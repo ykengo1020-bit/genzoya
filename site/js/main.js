@@ -1,0 +1,354 @@
+import { PARAM, COLORS, PRESETS, MASK_PARAMS, MASK_SHAPE, MASK_TYPES, MAX_MASKS, defaults, merge, diff, lookOnly, cleanMask, clone } from './params.js';
+import { Engine, effectiveCrop, outputSize, oriented, FULL } from './engine.js';
+import { load, readThumb, isRaw, isPhoto } from './decode.js';
+import { exportPhoto, download } from './export.js';
+import { Agent, Link, describe, beforeEdit } from './agent.js';
+import { curveLUT, GREY } from './color.js';
+import { RELAY } from './config.js';
+
+const $ = s => document.querySelector(s), SVG = 'http://www.w3.org/2000/svg';
+const el = (tag, props = {}, ...kids) => { const n = document.createElement(tag); for (const [k, v] of Object.entries(props)) k in n && k !== 'list' ? n[k] = v : n.setAttribute(k, v); n.append(...kids.filter(x => x != null)); return n; };
+const svg = (tag, props = {}) => { const n = document.createElementNS(SVG, tag); for (const [k, v] of Object.entries(props)) n.setAttribute(k, v); return n; };
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const press = (box, attr, val) => box.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset[attr] === String(val)));
+
+const stage = $('#stage'), canvas = $('#view'), overlay = $('#overlay');
+const app = {
+  photos: [], current: null, tab: 'adjust', dragging: false,
+  view: { fit: true, scale: 1, x: .5, y: .5 }, clip: false, before: false, split: null, mask: null, showMask: false, picking: false, aspect: 'free', mixer: 'sat', grade: 'Shadow', curveCh: 'rgb',
+  open: {},
+};
+window.genzoya = app;
+
+/* ---------- 描画 ---------- */
+let raf = 0;
+const draw = () => { raf ||= requestAnimationFrame(() => { raf = 0; paint(); }); };
+function layout() {
+  const p = app.current, dpr = devicePixelRatio || 1, W = Math.round(stage.clientWidth * dpr), H = Math.round(stage.clientHeight * dpr);
+  if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+  if (!p?.tex) return null;
+  const crop = app.tab === 'crop', [iw, ih] = crop ? oriented(p, p.edit) : outputSize(p, p.edit), pad = (crop ? 36 : 14) * dpr;
+  const fit = Math.min((W - 2 * pad) / iw, (H - 2 * pad) / ih), v = app.view, s = v.fit || crop ? fit : v.scale, w = iw * s, h = ih * s;
+  const place = (len, box, c) => len <= box ? (box - len) / 2 : clamp(box / 2 - c * len, box - len, 0);
+  return { x: place(w, W, v.x), y: place(h, H, v.y), w, h, W, H, s, fit, dpr, crop };
+}
+function paint() {
+  const p = app.current, L = app.L = layout(), gl = app.engine.gl;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  if (!L) { overlay.replaceChildren(); $('#split').hidden = true; return; }
+  const x0 = Math.max(0, Math.round(L.x)), y0 = Math.max(0, Math.round(L.y)), x1 = Math.min(L.W, Math.round(L.x + L.w)), y1 = Math.min(L.H, Math.round(L.y + L.h));
+  const part = (e, a, b, slot) => { if (b > a && y1 > y0) app.engine.render(p, e, { x: (a - L.x) / L.w, y: (y0 - L.y) / L.h, w: (b - a) / L.w, h: (y1 - y0) / L.h }, b - a, y1 - y0, { vp: [a, L.H - y1, b - a, y1 - y0], frame: L.crop, clip: app.clip, showMask: app.showMask && app.tab === 'mask' ? app.mask : null, slot }); };
+  const splitOn = app.split !== null && !L.crop, sp = $('#split'); sp.hidden = !splitOn;
+  if (app.before) part(beforeEdit(p), x0, x1, 'B');
+  else if (splitOn) { const m = Math.round(clamp(app.split * L.W, x0, x1)); part(p.edit, m, x1, ''); part(beforeEdit(p), x0, m, 'B'); sp.style.left = app.split * 100 + '%'; sp.setAttribute('aria-valuenow', Math.round(app.split * 100)); }
+  else part(p.edit, x0, x1, '');
+  paintOverlay(L); stats();
+}
+let statT = 0, statLast = 0;
+function stats() { clearTimeout(statT); const run = () => { statLast = performance.now(); const p = app.current; if (!p?.tex) return; const [w, h] = outputSize(p, p.edit), k = 256 / Math.max(w, h); app.px = app.engine.read(p, app.before ? beforeEdit(p) : p.edit, Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)), FULL, { slot: 'H' }); histogram(); }; const wait = 70 - (performance.now() - statLast); wait <= 0 ? run() : statT = setTimeout(run, wait); }
+
+/* ---------- 編集と履歴 ---------- */
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+function live(patch) { const p = app.current; if (!p) return; Object.assign(p.edit, patch); draw(); sync(); }
+app.commit = (edit, label, who = 'you', p = app.current) => {
+  const prev = p.log[p.at].edit; if (same(edit, prev)) { p.edit = clone(edit); if (p === app.current) { draw(); sync(); } return; }
+  const what = describe(prev, edit), last = p.log[p.at];
+  p.log.length = p.at + 1;
+  // 同じ項目を続けて動かしたら1件にまとめる
+  if (who === 'you' && last.who === 'you' && p.at > 0 && Date.now() - last.t < 1500 && Object.keys(diff(edit, prev)).join() === last.keys) { last.edit = clone(edit); last.t = Date.now(); last.label = label || describe(p.log[p.at - 1].edit, edit); }
+  else { p.log.push({ edit: clone(edit), label: label || what, what, who, t: Date.now(), keys: Object.keys(diff(edit, prev)).join() }); if (p.log.length > 100) p.log.shift(); p.at = p.log.length - 1; }
+  p.edit = clone(edit); if (app.mask && p === app.current && !p.edit.masks.some(m => m.id === app.mask)) app.mask = null;
+  after(p); if (who === 'ai') ticket(label && !label.startsWith(what) ? `${label}(${what})` : label || what);
+};
+const done = label => app.current && app.commit(app.current.edit, label);
+app.step = d => { const p = app.current; if (!p || !p.log[p.at + d]) return false; goto(p.at + d); return true; };
+function goto(i) { const p = app.current; $('#ticket').hidden = true; p.at = i; p.edit = clone(p.log[i].edit); if (!p.edit.masks.some(m => m.id === app.mask)) app.mask = null; after(p); }
+function after(p) {
+  try { const d = diff(p.edit, defaults(p.kind)); Object.keys(d).length ? localStorage.setItem('gz.e.' + p.key, JSON.stringify(d)) : localStorage.removeItem('gz.e.' + p.key); } catch { /* 保存領域がなくても編集は続けられる */ }
+  if (p === app.current) { draw(); rebuild(); } thumb(p);
+}
+let ticketT; function ticket(s) { const t = $('#ticket'); t.hidden = true; t.offsetWidth; t.querySelector('p').textContent = s; t.hidden = false; clearTimeout(ticketT); ticketT = setTimeout(() => t.hidden = true, 9000); }
+$('#ticket button').onclick = () => { app.step(-1); $('#ticket').hidden = true; };
+let sayT; app.said = (s, keep) => { const n = $('#status'); n.textContent = s ?? ''; n.hidden = !s; clearTimeout(sayT); if (s && !keep) sayT = setTimeout(() => n.hidden = true, 5000); };
+app.busyWithInput = () => app.dragging;
+
+app.auto = p => {
+  const s = app.engine.scene(p), st = (v, ev = 0) => Math.log2(v * 2 ** (p.baseEV + ev) / GREY);
+  const ev = clamp(-st(s.p50) * .55 - .1, -1.5, 1.8), hi = st(s.p99, ev), lo = st(s.p5, ev), r = v => Math.round(v);
+  return { exposure: ev, contrast: 0, highlights: hi > 1.7 ? r(clamp((1.7 - hi) * 42, -85, 0)) : 0, shadows: lo < -3 ? r(clamp((-3 - lo) * 20 + 8, 0, 60)) : 0, whites: hi < 1.7 ? r(clamp((1.7 - hi) * 18, 0, 35)) : 0, blacks: lo > -3.2 ? r(clamp(-(lo + 3.2) * 14, -35, 0)) : -5, vibrance: 14 };
+};
+app.copyLook = (from, to, who = 'you') => { const look = lookOnly(from.edit); for (const p of to) app.commit({ ...clone(p.edit), ...clone(look) }, `${from.name} の調整を貼り付け`, 'you', p); if (to.length) app.said(`${to.length}枚に調整を貼り付けました`); };
+app.untilFull = async p => { for (let i = 0; i < 600 && p.kind === 'raw' && !p.full && p.loading; i++) await new Promise(r => setTimeout(r, 100)); };
+
+/* ---------- 写真の読み込み ---------- */
+let nextId = 1, thumbQ = Promise.resolve();
+async function addFiles(files) {
+  const list = [...files].filter(f => isPhoto(f.name)); if (!list.length) { app.said('対応している写真が見つかりません。RAWかJPEGを選んでください'); return; }
+  const add = list.filter(f => !app.photos.some(p => p.name === f.name && p.file.size === f.size)).map(f => {
+    const kind = isRaw(f.name) ? 'raw' : 'jpeg', key = `${f.name}.${f.size}`, p = { id: String(nextId++), file: f, name: f.name, kind, key, edit: defaults(kind), meta: null, baseEV: 0 };
+    p.log = [{ edit: clone(p.edit), label: '読み込み', who: 'you', t: 0 }]; p.at = 0;
+    try { const s = localStorage.getItem('gz.e.' + key); if (s) { p.edit = merge(p.edit, JSON.parse(s)); p.log.push({ edit: clone(p.edit), label: '前回の続き', who: 'you', t: 0 }); p.at = 1; } } catch { /* 壊れた保存は無視 */ }
+    return p;
+  });
+  app.photos.push(...add); document.body.classList.remove('empty'); film();
+  for (const p of add) { p.ready = thumbQ = thumbQ.then(async () => { try { const t = await readThumb(p.file); p.thumbBlob = t.blob; p.meta ??= t.meta; if (t.blob && !p.tex) { const b = await createImageBitmap(t.blob, { resizeWidth: 192 }).catch(() => null); if (b) setThumb(p, c => { c.canvas.width = b.width; c.canvas.height = b.height; c.drawImage(b, 0, 0); }); } } catch (e) { console.warn(p.name, e); } }); }
+  await app.open(add[0] ?? app.photos.find(p => p.name === list[0].name));
+}
+app.open = async p => {
+  if (app.current !== p) { app.current = p; app.view = { ...app.view, fit: true }; app.mask = null; app.picking = false; }
+  film(); rebuild(); draw(); $('#photo-name').textContent = p.name;
+  if (p.tex) return;
+  if (p.loading) return p.loading;
+  p.error = null; const say = (s, warn) => app.current === p && app.said(s ?? warn, !!s);
+  let first; const shown = new Promise(r => first = r);
+  p.loading = (async () => {
+    await p.ready; let once = false;
+    try { await load(p, app.engine, (s, warn) => { say(s, warn); if (p.tex) { if (!once) { once = true; first(); } if (app.current === p) { draw(); rebuild(); } } }); thumb(p); }
+    catch (e) { console.error(e); p.error = `${p.name} を読み込めませんでした。ファイルが壊れているか、未対応の形式です`; if (app.current === p) app.said(p.error); }
+    finally { p.loading = null; first(); if (app.current === p) { draw(); rebuild(); } evict(); }
+  })();
+  await shown;
+};
+// GPUメモリを使いすぎないよう、直近3枚だけ保持
+let recent = []; function evict() { recent = [app.current, ...recent.filter(p => p !== app.current)]; for (const p of recent.slice(3)) if (!p.loading) { app.engine.release(p); p.full = false; } recent.length = Math.min(3, recent.length); }
+
+function setThumb(p, fn) { const c = p.canvas ??= el('canvas'); fn(c.getContext('2d')); p.thumb = c.toDataURL('image/jpeg', .8); const n = document.querySelector(`.cell[data-id="${p.id}"]`); if (n) { n.style.backgroundImage = `url(${p.thumb})`; n.classList.toggle('edited', edited(p)); } }
+const edited = p => Object.keys(diff(p.edit, defaults(p.kind))).length > 0;
+let thumbT; function thumb(p) { if (!p.tex) { film(); return; } clearTimeout(thumbT); thumbT = setTimeout(() => { if (!p.tex) return; const [W, H] = outputSize(p, p.edit), k = 192 / Math.max(W, H), w = Math.max(1, Math.round(W * k)), h = Math.max(1, Math.round(H * k)), px = app.engine.read(p, p.edit, w, h, FULL, { slot: 'T' }); setThumb(p, c => { c.canvas.width = w; c.canvas.height = h; c.putImageData(new ImageData(px, w, h), 0, 0); }); }, 250); }
+function film() {
+  $('#film').replaceChildren(...app.photos.map(p => { const b = el('button', { className: 'cell' + (edited(p) ? ' edited' : ''), title: p.name, onclick: () => app.open(p) }, el('span', { textContent: p.name })); b.dataset.id = p.id; b.setAttribute('role', 'option'); b.setAttribute('aria-selected', p === app.current); if (p.thumb) b.style.backgroundImage = `url(${p.thumb})`; return b; }));
+  $('#film').querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+/* ---------- スライダー ---------- */
+let widgets = [];
+const TRACKS = { temp: 'linear-gradient(90deg,#4f86d9,#b9b9b9,#e0b23e)', tint: 'linear-gradient(90deg,#4fae5c,#b9b9b9,#c45bb5)' };
+const HUES = 'linear-gradient(90deg,#e5484d,#e0c23a,#46b85c,#3fbcc4,#4a74e0,#c14fc7,#e5484d)';
+function slider(q, get, set, commit, { track, label } = {}) {
+  const r = el('input', { type: 'range', min: q.min, max: q.max, step: q.step, ariaLabel: label ?? q.label }), t = el('input', { type: 'text', inputMode: 'decimal', ariaLabel: `${label ?? q.label}の数値` }), l = el('label', { textContent: label ?? q.label, title: 'ダブルクリックで初期値に戻す' }), row = el('div', { className: 'sl' }, l, r, t);
+  const base = () => q.def ?? app.current?.profile?.asShot[q.key] ?? (q.key === 'temp' ? 5500 : 0), pos = v => (v - q.min) / (q.max - q.min) * 100;
+  if (track) r.style.setProperty('--track', track);
+  // 色温度は低い側ほど細かく効くよう、ミレッドで割り振る
+  const mired = q.key === 'temp' && q.min === 2000, toR = v => mired ? q.min + (1 / q.min - 1 / v) / (1 / q.min - 1 / q.max) * (q.max - q.min) : v, fromR = x => mired ? Math.round(1 / (1 / q.min - (x - q.min) / (q.max - q.min) * (1 / q.min - 1 / q.max)) / q.step) * q.step : x;
+  const refresh = () => { const raw = get(), v = raw ?? base(); r.value = toR(v); const a = pos(clamp(base(), q.min, q.max)), b = pos(toR(v)); r.style.setProperty('--a', Math.min(a, b) + '%'); r.style.setProperty('--b', Math.max(a, b) + '%'); if (document.activeElement !== t) t.value = q.step < .1 ? v.toFixed(2) : q.step < 1 ? v.toFixed(1) : Math.round(v); if (q.min < 0 && v > 0 && document.activeElement !== t) t.value = '+' + t.value; row.classList.toggle('changed', raw !== q.def); };
+  r.oninput = () => { app.dragging = true; set(+(+fromR(+r.value)).toFixed(3)); refresh(); }; r.onchange = () => { app.dragging = false; commit(); };
+  t.onfocus = () => t.select(); t.onchange = () => { const v = parseFloat(t.value.replace('−', '-').replace(/[^\d.+-]/g, '')); if (Number.isFinite(v)) { set(clamp(v, q.min, q.max)); commit(); } t.blur(); refresh(); };
+  t.onkeydown = e => { const d = { ArrowUp: 1, ArrowDown: -1 }[e.key]; if (e.key === 'Enter') t.blur(); if (d) { e.preventDefault(); set(clamp(+((get() ?? base()) + d * q.step * (e.shiftKey ? 10 : 1)).toFixed(3), q.min, q.max)); commit(); t.value = get(); } };
+  l.ondblclick = () => { set(q.def); commit(); refresh(); };
+  widgets.push(refresh); refresh(); return row;
+}
+const P = (k, opt) => slider(PARAM[k], () => app.current.edit[k], v => live({ [k]: v }), () => done(), { track: TRACKS[k], ...opt });
+const sync = () => { for (const w of widgets) w(); };
+const button = (text, onclick, pressed) => { const b = el('button', { textContent: text, onclick }); if (pressed !== undefined) b.setAttribute('aria-pressed', !!pressed); return b; };
+
+/* ---------- 右パネル ---------- */
+const TABS = [['adjust', '調整'], ['crop', '切り抜き'], ['mask', '部分補正'], ['preset', 'プリセット'], ['log', '履歴']];
+$('#tabs').append(...TABS.map(([id, t]) => { const b = el('button', { textContent: t, onclick: () => setTab(id) }); b.dataset.t = id; b.setAttribute('role', 'tab'); return b; }));
+function setTab(id) { app.tab = id; app.picking = false; $('#pane').scrollTop = 0; rebuild(); draw(); }
+function section(id, title, keys, build, open = false) {
+  const p = app.current, d0 = defaults(p.kind), d = el('details', { open: app.open[id] ?? open }), s = el('summary', { textContent: title });
+  d.ontoggle = () => { app.open[id] = d.open; };
+  const reset = el('button', { textContent: 'リセット', onclick: e => { e.preventDefault(); const r = {}; for (const k of keys) r[k] = clone(d0[k]); live(r); done(`${title}をリセット`); } }); s.append(reset);
+  widgets.push(() => { reset.hidden = keys.every(k => same(app.current.edit[k], d0[k])); });
+  d.append(s, el('div', { className: 'body' }, ...build())); return d;
+}
+function rebuild() {
+  const p = app.current; widgets = []; if (!p) return;
+  document.querySelectorAll('#tabs button').forEach(b => b.setAttribute('aria-selected', b.dataset.t === app.tab));
+  const m = p.meta, f = v => v >= .4 ? `${+v.toFixed(1)}秒` : `1/${Math.round(1 / v)}秒`;
+  $('#exif').replaceChildren(...(m ? [el('span', { textContent: m.camera, title: m.lens }), el('span', { textContent: [m.focal && `${m.focal}mm`, m.aperture && `f/${m.aperture}`, m.shutter && f(m.shutter), m.iso && `ISO ${m.iso}`].filter(Boolean).join('  ') })] : []));
+  $('#b-undo').disabled = p.at === 0; $('#b-redo').disabled = p.at >= p.log.length - 1;
+  stage.classList.toggle('pick', app.picking);
+  const pane = $('#pane'), top = pane.scrollTop; pane.replaceChildren(...({ adjust: paneAdjust, crop: paneCrop, mask: paneMask, preset: panePreset, log: paneLog })[app.tab](p)); pane.scrollTop = top; sync();
+}
+function paneAdjust(p) {
+  const L = 'exposure contrast highlights shadows whites blacks'.split(' '), T = 'texture clarity dehaze'.split(' '), D = 'sharpen sharpenRadius noiseLuma noiseColor'.split(' '), X = 'vignette grain grainSize'.split(' ');
+  return [
+    section('light', 'ライト', L, () => [el('div', { className: 'tools' }, button('自動補正', () => p.tex && app.commit(merge(p.edit, app.auto(p)), '自動補正'))), ...L.map(k => P(k))], true),
+    section('color', 'カラー', ['temp', 'tint', 'vibrance', 'saturation', 'monochrome'], () => [
+      el('div', { className: 'tools' }, button('スポイト', () => { app.picking = !app.picking; rebuild(); if (app.picking) app.said('写真の中の、白かグレーのはずの場所をクリックしてください'); }, app.picking), button('モノクロ', () => { live({ monochrome: !p.edit.monochrome }); done(); }, p.edit.monochrome)),
+      P('temp'), P('tint'), P('vibrance'), P('saturation')], true),
+    section('presence', '質感', T, () => T.map(k => P(k)), true),
+    section('curve', 'トーンカーブ', ['curve'], curveUI),
+    section('mixer', 'カラーミキサー', COLORS.flatMap(([c]) => ['hue' + c, 'sat' + c, 'lum' + c]), () => {
+      const names = { hue: '色相', sat: '彩度', lum: '輝度' };
+      return [el('div', { className: 'tools' }, ...Object.entries(names).map(([k, n]) => button(n, () => { app.mixer = k; rebuild(); }, app.mixer === k))), ...COLORS.map(([c, ja, h], i) => {
+        const at = d => `oklch(.68 .15 ${h + d})`; return P(app.mixer + c, { label: ja, track: { hue: `linear-gradient(90deg,${at(-34)},${at(0)},${at(34)})`, sat: `linear-gradient(90deg,oklch(.68 0 0),oklch(.68 .19 ${h}))`, lum: `linear-gradient(90deg,oklch(.3 .08 ${h}),oklch(.88 .09 ${h}))` }[app.mixer] });
+      })];
+    }),
+    section('grade', 'カラーグレーディング', ['Shadow', 'Mid', 'High'].flatMap(z => [`grade${z}Hue`, `grade${z}Sat`]), () => [['Shadow', 'シャドウ'], ['Mid', '中間調'], ['High', 'ハイライト']].flatMap(([z, n]) => [P(`grade${z}Hue`, { label: `${n}の色`, track: HUES }), P(`grade${z}Sat`, { label: '強さ' })])),
+    section('detail', 'ディテール', D, () => D.map(k => P(k))),
+    section('effect', '効果', X, () => X.map(k => P(k))),
+    section('lens', 'レンズ', ['distortion'], () => [P('distortion')]),
+    el('div', { className: 'tools', style: 'padding-top:14px' }, button('調整をコピー', copyEdit), button('貼り付け', pasteEdit), button('すべてリセット', () => app.commit(defaults(p.kind), 'すべてリセット'))),
+  ];
+}
+const ASPECTS = [['free', '自由', 0], ['orig', '元の比率', -1], ['1', '1:1', 1], ['3:2', '3:2', 3 / 2], ['4:3', '4:3', 4 / 3], ['5:4', '5:4', 5 / 4], ['16:9', '16:9', 16 / 9]];
+function aspectOf(p) { const a = ASPECTS.find(x => x[0] === app.aspect)[2], [W, H] = oriented(p, p.edit); if (!a) return 0; if (a < 0) return W / H; return app.tall ? 1 / a : a; }
+function paneCrop(p) {
+  const fitAspect = () => { const r = aspectOf(p); if (!r) return; const [W, H] = oriented(p, p.edit), c = p.edit.crop, cx = c.x + c.w / 2, cy = c.y + c.h / 2; let w = c.w, h = w * W / r / H; if (h > c.h) { h = c.h; w = h * H * r / W; } live({ crop: { x: cx - w / 2, y: cy - h / 2, w, h } }); done('切り抜きの比率'); };
+  const turn = d => { const c = p.edit.crop, r = (p.edit.rotate + d + 360) % 360, k = d > 0 ? { x: 1 - c.y - c.h, y: c.x, w: c.h, h: c.w } : { x: c.y, y: 1 - c.x - c.w, w: c.h, h: c.w }; live({ rotate: r, crop: k }); done('回転'); };
+  const [w, h] = outputSize(p, p.edit);
+  return [el('p', { className: 'hint', textContent: '枠の角や辺をドラッグして切り抜きます。枠の中をドラッグすると位置が動きます。' }), el('div', { className: 'tools' }, ...ASPECTS.map(([k, n]) => button(n, () => { app.aspect = k; app.tall = p.edit.crop.h * oriented(p, p.edit)[1] > p.edit.crop.w * oriented(p, p.edit)[0]; rebuild(); fitAspect(); }, app.aspect === k)), button('縦横を入れ替え', () => { app.tall = !app.tall; const c = p.edit.crop, [W, H] = oriented(p, p.edit), k = Math.min(1, W / (c.h * H), H / (c.w * W)), nw = c.h * H * k / W, nh = c.w * W * k / H; live({ crop: { w: nw, h: nh, x: clamp(c.x + c.w / 2 - nw / 2, 0, 1 - nw), y: clamp(c.y + c.h / 2 - nh / 2, 0, 1 - nh) } }); done('縦横を入れ替え'); })),
+    P('angle'), el('div', { className: 'tools', style: 'margin-top:10px' }, button('左に90度', () => turn(-90)), button('右に90度', () => turn(90)), button('左右反転', () => { live({ flipH: !p.edit.flipH, crop: { ...p.edit.crop, x: 1 - p.edit.crop.x - p.edit.crop.w }, angle: -p.edit.angle || 0 }); done('左右反転'); }), button('リセット', () => { app.aspect = 'free'; live({ crop: { ...FULL }, angle: 0, rotate: 0, flipH: false }); done('切り抜きをリセット'); })), el('p', { className: 'hint', textContent: p.tex ? `切り抜き後の大きさ ${w} × ${h}px` : '' })];
+}
+function paneMask(p) {
+  const ms = p.edit.masks, sel = ms.find(m => m.id === app.mask), c = effectiveCrop(p.edit, ...oriented(p, p.edit));
+  const add = type => { if (ms.length >= MAX_MASKS) return app.said(`部分補正は${MAX_MASKS}個までです`); const at = (u, v) => [c.x + u * c.w, c.y + v * c.h], [x0, y0] = at(.5, .1), [x1, y1] = at(.5, .55), [cx, cy] = at(.5, .5); const m = cleanMask({ type, x0, y0, x1, y1, cx, cy, rx: c.w * .25, ry: c.h * .25 * Math.min(1.5, c.w * oriented(p, p.edit)[0] / (c.h * oriented(p, p.edit)[1])), name: MASK_TYPES[type], ...(type === 'luminance' ? { lumMin: 60 } : { exposure: -.5 }) }); app.mask = m.id; const e = clone(p.edit); e.masks.push(m); app.commit(e, `${MASK_TYPES[type]}を追加`); };
+  const upd = (o, end) => { const m = p.edit.masks.find(x => x.id === app.mask); if (m) { Object.assign(m, o); draw(); } if (end) done(); }, S = q => slider(q, () => p.edit.masks.find(x => x.id === app.mask)?.[q.key] ?? q.def, v => upd({ [q.key]: v }), () => done(), { track: q.key === 'temp' || q.key === 'tint' ? TRACKS[q.key] : null });
+  return [el('div', { className: 'tools', style: 'padding-top:12px' }, ...Object.entries(MASK_TYPES).map(([t, n]) => button(`${n}を追加`, () => add(t)))),
+    ...(ms.length ? ms.map(m => { const n = el('div', { className: 'mask' + (m === sel ? ' sel' : '') }, button(m.name || MASK_TYPES[m.type], () => { app.mask = m === sel ? null : m.id; rebuild(); draw(); }), button(m.on ? '隠す' : '表示', () => { m.on = !m.on; done('部分補正の表示'); }), button('削除', () => { const e = clone(p.edit); e.masks = e.masks.filter(x => x.id !== m.id); app.commit(e, '部分補正を削除'); })); return n; }) : [el('p', { className: 'hint', textContent: '空だけ暗く、顔だけ明るく、のように場所を決めて補正します。上のボタンで追加し、写真の上で位置と大きさを決めてください。' })]),
+    ...(sel ? [el('div', { className: 'tools', style: 'margin:12px 0 6px' }, button('範囲を赤で表示', () => { app.showMask = !app.showMask; rebuild(); draw(); }, app.showMask), button('範囲を反転', () => { sel.invert = !sel.invert; done('範囲を反転'); rebuild(); }, sel.invert)), ...MASK_PARAMS.map(S), ...MASK_SHAPE.filter(q => q.key !== 'feather' || sel.type === 'radial').map(S)] : [])];
+}
+function panePreset(p) {
+  const box = el('div', { className: 'presets' });
+  for (const q of PRESETS) { const c = el('canvas', { width: 150, height: 100 }), b = el('button', { onclick: () => app.commit(merge(p.edit, q.set), `プリセット「${q.name}」`) }, c, el('span', { textContent: q.name })); box.append(b);
+    if (p.tex) { const [W, H] = outputSize(p, p.edit), k = Math.min(300 / W, 200 / H), w = Math.max(1, Math.round(W * k)), h = Math.max(1, Math.round(H * k)); c.width = w; c.height = h; c.getContext('2d').putImageData(new ImageData(app.engine.read(p, merge(p.edit, q.set), w, h, FULL, { slot: 'T' }), w, h), 0, 0); } }
+  return [el('p', { className: 'hint', textContent: '今の調整に重ねて適用します。' }), box];
+}
+function paneLog(p) { const ul = el('ol', { className: 'log' }); p.log.forEach((h, i) => { const b = el('button', { onclick: () => goto(i), className: i > p.at ? 'future' : '' }, el('span', { className: 'who', textContent: i === 0 ? '' : h.who === 'ai' ? 'AI' : '自分' }), el('span', { textContent: h.label, title: h.what ?? '' })); if (i === p.at) b.setAttribute('aria-current', 'true'); ul.prepend(el('li', { className: h.who }, b)); }); return [ul]; }
+
+/* ---------- トーンカーブ ---------- */
+function curveUI() {
+  const names = { rgb: '全体', r: '赤', g: '緑', b: '青' }, cv = el('canvas', { id: 'curve', width: 600, height: 600, tabIndex: 0, ariaLabel: 'トーンカーブ。クリックで点を追加、ダブルクリックで点を削除' }), g = cv.getContext('2d'); let drag = -1;
+  const get = () => app.current.edit.curve[app.curveCh], set = pts => live({ curve: { ...app.current.edit.curve, [app.curveCh]: pts } });
+  const paintC = () => { g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, 600, 600); g.setTransform(.95, 0, 0, .95, 15, 15); g.strokeStyle = '#444'; g.lineWidth = 1; for (let i = 1; i < 4; i++) { g.beginPath(); g.moveTo(i * 150, 0); g.lineTo(i * 150, 600); g.moveTo(0, i * 150); g.lineTo(600, i * 150); g.stroke(); }
+    const pts = get(), l = curveLUT(pts); g.strokeStyle = { rgb: '#fff', r: '#ff6b6b', g: '#5fd47a', b: '#6c9bff' }[app.curveCh]; g.lineWidth = 3; g.beginPath(); l.forEach((y, i) => g.lineTo(i / 255 * 600, 600 - y * 600)); g.stroke(); g.fillStyle = '#fff'; for (const [x, y] of pts) { g.beginPath(); g.arc(x * 600, 600 - y * 600, 9, 0, 7); g.fill(); } };
+  const at = e => { const r = cv.getBoundingClientRect(); const f = v => clamp((v - .025) / .95, 0, 1); return [f((e.clientX - r.left) / r.width), 1 - f((e.clientY - r.top) / r.height)]; }, near = q => get().findIndex(k => Math.hypot(k[0] - q[0], k[1] - q[1]) < .05);
+  cv.onpointerdown = e => { cv.setPointerCapture(e.pointerId); app.dragging = true; const q = at(e); drag = near(q); if (drag < 0) { if (get().length >= 16) return; const pts = [...get(), q].sort((a, b) => a[0] - b[0]); drag = pts.indexOf(q); set(pts); } };
+  cv.onpointermove = e => { if (drag < 0) return; const q = at(e), pts = get().map(k => [...k]), a = drag ? pts[drag - 1][0] + .01 : 0, b = drag < pts.length - 1 ? pts[drag + 1][0] - .01 : 1; pts[drag] = [clamp(q[0], a, b), q[1]]; set(pts); };
+  cv.onpointerup = cv.onpointercancel = () => { if (drag < 0) return; drag = -1; app.dragging = false; done(); };
+  cv.ondblclick = e => { const i = near(at(e)), pts = get(); if (i > 0 && i < pts.length - 1) { set(pts.filter((_, j) => j !== i)); done(); } };
+  widgets.push(paintC); return [el('div', { className: 'tools' }, ...Object.entries(names).map(([k, n]) => button(n, () => { app.curveCh = k; rebuild(); }, app.curveCh === k))), cv];
+}
+
+/* ---------- ヒストグラム(つかんで動かせる) ---------- */
+const ZONES = ['blacks', 'shadows', 'exposure', 'highlights', 'whites']; let zone = -1, zdrag = null;
+function histogram() {
+  const c = $('#histo canvas'), d = devicePixelRatio || 1, W = c.width = Math.round(c.clientWidth * d), H = c.height = Math.round(c.clientHeight * d), g = c.getContext('2d'), px = app.px; if (!px || !W) return;
+  const h = [0, 1, 2].map(() => new Float32Array(256)); for (let i = 0; i < px.length; i += 4) if (px[i + 3]) for (let k = 0; k < 3; k++) h[k][px[i + k]]++;
+  const sm = h.map(a => a.map((_, i) => { let s = 0, w = 0; for (let j = -2; j <= 2; j++) if (i + j >= 0 && i + j < 256) { const q = 3 - Math.abs(j); s += a[i + j] * q; w += q; } return s / w; })), srt = [].concat(...sm.map(a => [...a.slice(2, 254)])).sort((a, b) => a - b), top = Math.max(1, srt[Math.floor(srt.length * .985)] * 1.15);
+  if (zone >= 0) { g.fillStyle = '#3a3a3a'; g.fillRect(zone / 5 * W, 0, W / 5, H); }
+  g.globalCompositeOperation = 'lighter'; ['#c8403c', '#3f9e4d', '#3e63c9'].forEach((f, k) => { g.fillStyle = f; g.beginPath(); g.moveTo(0, H); for (let i = 0; i < 256; i++) g.lineTo(i / 255 * W, H - Math.min(1, sm[k][i] / top) * (H - 4 * d)); g.lineTo(W, H); g.fill(); }); g.globalCompositeOperation = 'source-over';
+  const k = ZONES[zone]; if (k && app.current) { const v = app.current.edit[k]; $('#zone').textContent = `${PARAM[k].label} ${v > 0 ? '+' : ''}${k === 'exposure' ? v.toFixed(2) : v}`; } else $('#zone').textContent = '';
+}
+{ const h = $('#histo'); h.title = '左右にドラッグすると、その明るさの部分を調整できます';
+  h.onpointerdown = e => { if (!app.current?.tex) return; h.setPointerCapture(e.pointerId); zdrag = { x: e.clientX, v: app.current.edit[ZONES[zone]] ?? 0 }; app.dragging = true; };
+  h.onpointermove = e => { const r = h.getBoundingClientRect(); if (zdrag) { const k = ZONES[zone], q = PARAM[k], d = (e.clientX - zdrag.x) / r.width; live({ [k]: clamp(Math.round((zdrag.v + d * (k === 'exposure' ? 5 : 200)) / q.step) * q.step, q.min, q.max) }); } else { const z = clamp(Math.floor((e.clientX - r.left) / r.width * 5), 0, 4); if (z !== zone) { zone = z; histogram(); } } };
+  h.onpointerup = h.onpointercancel = () => { if (zdrag) { zdrag = null; app.dragging = false; done(); } }; h.onpointerleave = () => { if (!zdrag) { zone = -1; histogram(); } }; }
+
+/* ---------- 写真の上の操作 ---------- */
+const uvAt = e => { const r = stage.getBoundingClientRect(), L = app.L; return [((e.clientX - r.left) * L.dpr - L.x) / L.w, ((e.clientY - r.top) * L.dpr - L.y) / L.h]; };
+function paintOverlay(L) {
+  overlay.replaceChildren(); const p = app.current; if (app.before) return; const X = u => (L.x + u * L.w) / L.dpr, Y = v => (L.y + v * L.h) / L.dpr;
+  if (L.crop) {
+    const c = effectiveCrop(p.edit, ...oriented(p, p.edit)), x = X(c.x), y = Y(c.y), w = c.w * L.w / L.dpr, h = c.h * L.h / L.dpr;
+    overlay.append(svg('path', { class: 'shade', d: `M0 0H${L.W}V${L.H}H0ZM${x} ${y}h${w}v${h}h${-w}Z` })); for (let i = 1; i < 3; i++) overlay.append(svg('path', { class: 'ln thin', d: `M${x + w * i / 3} ${y}v${h}M${x} ${y + h * i / 3}h${w}` })); overlay.append(svg('rect', { class: 'ln', x, y, width: w, height: h }));
+    const area = svg('rect', { class: 'area', x, y, width: w, height: h, style: 'cursor:move' }); area.dataset.h = 'move'; overlay.append(area);
+    for (const [k, d, cur] of [['n', `M${x} ${y}h${w}`, 'ns'], ['s', `M${x} ${y + h}h${w}`, 'ns'], ['w', `M${x} ${y}v${h}`, 'ew'], ['e', `M${x + w} ${y}v${h}`, 'ew']]) { const n = svg('path', { class: 'hit', d, style: `cursor:${cur}-resize` }); n.dataset.h = k; overlay.append(n); }
+    for (const [k, a, b, cur] of [['nw', 0, 0, 'nwse'], ['ne', 1, 0, 'nesw'], ['sw', 0, 1, 'nesw'], ['se', 1, 1, 'nwse']]) { const n = svg('circle', { class: 'dot', cx: x + a * w, cy: y + b * h, r: 7, style: `cursor:${cur}-resize` }); n.dataset.h = k; overlay.append(n); }
+  } else if (app.tab === 'mask') {
+    const m = p.edit.masks.find(k => k.id === app.mask); if (!m || !m.on) return; const c = effectiveCrop(p.edit, ...oriented(p, p.edit)), U = x => X((x - c.x) / c.w), V = y => Y((y - c.y) / c.h), dot = (h, x, y) => { const n = svg('circle', { class: 'dot', cx: x, cy: y, r: 7 }); n.dataset.h = h; overlay.append(n); };
+    if (m.type === 'linear') { const a = [U(m.x0), V(m.y0)], b = [U(m.x1), V(m.y1)], dx = b[0] - a[0], dy = b[1] - a[1], n = Math.hypot(dx, dy) || 1, px = -dy / n * 3000, py = dx / n * 3000; for (const [q, cl] of [[a, 'ln'], [b, 'ln dash']]) overlay.append(svg('path', { class: cl, d: `M${q[0] - px} ${q[1] - py}L${q[0] + px} ${q[1] + py}` })); overlay.append(svg('path', { class: 'ln thin', d: `M${a}L${b}` })); dot('mid', (a[0] + b[0]) / 2, (a[1] + b[1]) / 2); dot('p0', ...a); dot('p1', ...b); }
+    if (m.type === 'radial') { const cx = U(m.cx), cy = V(m.cy), rx = U(m.cx + m.rx) - cx, ry = V(m.cy + m.ry) - cy; overlay.append(svg('ellipse', { class: 'ln', cx, cy, rx, ry })); if (m.feather) { const f = 1 - m.feather / 100 * .98; overlay.append(svg('ellipse', { class: 'ln thin dash', cx, cy, rx: rx * f, ry: ry * f })); } dot('c', cx, cy); dot('rx', cx + rx, cy); dot('ry', cx, cy + ry); }
+  }
+}
+let act = null; const pts = new Map();
+stage.addEventListener('pointerdown', e => {
+  if (!app.L || e.button > 0 || e.target.closest('button,#split')) return; const p = app.current, h = e.target.dataset?.h; stage.setPointerCapture(e.pointerId); pts.set(e.pointerId, [e.clientX, e.clientY]);
+  if (pts.size === 2 && !app.L.crop) { const [a, b] = [...pts.values()]; act = { k: 'pinch', d: Math.hypot(a[0] - b[0], a[1] - b[1]), s: app.L.s }; return; }
+  if (app.picking) { const [u, v] = uvAt(e); if (u > 0 && v > 0 && u < 1 && v < 1) { const { temp, tint } = p.profile.pick(app.engine.sample(p, p.edit, u, v)); app.picking = false; live({ temp, tint }); done('スポイトで色温度を合わせる'); rebuild(); app.said(null); } return; }
+  const uv = uvAt(e); if (h && app.L.crop) act = { k: 'crop', h, uv, c: { ...effectiveCrop(p.edit, ...oriented(p, p.edit)) } };
+  else if (h) { act = { k: 'mask', h, uv, m: { ...p.edit.masks.find(m => m.id === app.mask) }, c: effectiveCrop(p.edit, ...oriented(p, p.edit)) }; }
+  else if (!app.L.crop) { act = { k: 'pan', x: e.clientX, y: e.clientY, vx: app.view.x, vy: app.view.y }; if (!app.view.fit) stage.classList.add('panning'); }
+  if (h) app.dragging = true;
+});
+stage.addEventListener('pointermove', e => {
+  if (!act || !app.L) return; const p = app.current, L = app.L; if (pts.has(e.pointerId)) pts.set(e.pointerId, [e.clientX, e.clientY]);
+  if (act.k === 'pinch' && pts.size === 2) { const [a, b] = [...pts.values()]; zoomTo(act.s * Math.hypot(a[0] - b[0], a[1] - b[1]) / act.d, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2); }
+  else if (act.k === 'pan' && !app.view.fit) { app.view.x = clamp(act.vx - (e.clientX - act.x) * L.dpr / L.w, 0, 1); app.view.y = clamp(act.vy - (e.clientY - act.y) * L.dpr / L.h, 0, 1); draw(); }
+  else if (act.k === 'crop') { const [u, v] = uvAt(e), dx = u - act.uv[0], dy = v - act.uv[1]; live({ crop: dragCrop(p, act.c, act.h, dx, dy) }); }
+  else if (act.k === 'mask') { const [u, v] = uvAt(e), dx = (u - act.uv[0]) * act.c.w, dy = (v - act.uv[1]) * act.c.h, m = p.edit.masks.find(k => k.id === app.mask), o = act.m; if (!m) return;
+    ({ p0: () => { m.x0 = o.x0 + dx; m.y0 = o.y0 + dy; }, p1: () => { m.x1 = o.x1 + dx; m.y1 = o.y1 + dy; }, mid: () => { m.x0 = o.x0 + dx; m.y0 = o.y0 + dy; m.x1 = o.x1 + dx; m.y1 = o.y1 + dy; }, c: () => { m.cx = o.cx + dx; m.cy = o.cy + dy; }, rx: () => { m.rx = Math.max(.01, o.rx + dx); }, ry: () => { m.ry = Math.max(.01, o.ry + dy); } })[act.h](); draw(); }
+});
+const up = e => { pts.delete(e.pointerId); if (act && (act.k === 'crop' || act.k === 'mask')) { app.dragging = false; const k = act.k; act = null; if (k === 'crop') app.current.edit.crop = effectiveCrop(app.current.edit, ...oriented(app.current, app.current.edit)); done(); } if (!pts.size) act = null; stage.classList.remove('panning'); };
+stage.addEventListener('pointerup', up); stage.addEventListener('pointercancel', up);
+function dragCrop(p, c, h, dx, dy) {
+  if (h === 'move') return { ...c, x: clamp(c.x + dx, 0, 1 - c.w), y: clamp(c.y + dy, 0, 1 - c.h) };
+  let l = c.x, t = c.y, r = c.x + c.w, b = c.y + c.h; const [W, H] = oriented(p, p.edit), a = aspectOf(p), M = .04;
+  if (h.includes('w')) l = clamp(l + dx, 0, r - M); if (h.includes('e')) r = clamp(r + dx, l + M, 1); if (h.includes('n')) t = clamp(t + dy, 0, b - M); if (h.includes('s')) b = clamp(b + dy, t + M, 1);
+  if (a) { let w = r - l, hh = b - t; const k = a * H / W; if (h.length === 1 ? 'ns'.includes(h) : w / hh > k) w = hh * k; else hh = w / k;
+    const mw = h.includes('w') ? c.x + c.w : h.includes('e') ? 1 - c.x : 2 * Math.min(c.x + c.w / 2, 1 - c.x - c.w / 2), mh = h.includes('n') ? c.y + c.h : h.includes('s') ? 1 - c.y : 2 * Math.min(c.y + c.h / 2, 1 - c.y - c.h / 2), s = Math.min(1, mw / w, mh / hh); w *= s; hh *= s;
+    l = h.includes('w') ? c.x + c.w - w : h.includes('e') ? c.x : c.x + c.w / 2 - w / 2; t = h.includes('n') ? c.y + c.h - hh : h.includes('s') ? c.y : c.y + c.h / 2 - hh / 2; return { x: l, y: t, w, h: hh }; }
+  return { x: l, y: t, w: r - l, h: b - t };
+}
+function zoomTo(s, cx, cy) {
+  const L = app.L; if (!L || L.crop) return; const r = stage.getBoundingClientRect(); cx = ((cx ?? r.left + r.width / 2) - r.left) * L.dpr; cy = ((cy ?? r.top + r.height / 2) - r.top) * L.dpr;
+  const u = clamp((cx - L.x) / L.w, 0, 1), v = clamp((cy - L.y) / L.h, 0, 1); s = clamp(s, L.fit, 8); if (s <= L.fit * 1.001) app.view.fit = true; else { const w = L.w / L.s * s, h = L.h / L.s * s; app.view = { fit: false, scale: s, x: clamp(u + (L.W / 2 - cx) / w, 0, 1), y: clamp(v + (L.H / 2 - cy) / h, 0, 1) }; } zoomUI(); draw();
+}
+const zoomUI = () => { press($('#zoom'), 'z', app.view.fit ? 'fit' : app.view.scale); stage.classList.toggle('pan', !app.view.fit); };
+stage.addEventListener('wheel', e => { e.preventDefault(); if (app.L) zoomTo(app.L.s * Math.exp(-e.deltaY * (e.deltaMode ? .05 : .0016)), e.clientX, e.clientY); }, { passive: false });
+stage.addEventListener('dblclick', e => { if (!e.target.closest('button,#split') && !e.target.dataset?.h) zoomTo(app.view.fit ? 1 : 0, e.clientX, e.clientY); });
+$('#zoom').onclick = e => { const z = e.target.dataset.z; if (z) z === 'fit' ? zoomTo(0) : zoomTo(+z); };
+
+/* ---------- 表示の切り替え ---------- */
+const hold = on => { if (app.before !== on) { app.before = on; draw(); } };
+{ const b = $('#compare [data-c=hold]'); b.onpointerdown = e => { b.setPointerCapture(e.pointerId); hold(true); }; b.onpointerup = b.onpointercancel = b.onblur = () => hold(false); b.onkeydown = e => (e.key === ' ' || e.key === 'Enter') && hold(true); b.onkeyup = () => hold(false); }
+$('#compare [data-c=split]').onclick = e => { app.split = app.split === null ? .5 : null; e.currentTarget.setAttribute('aria-pressed', app.split !== null); draw(); };
+{ const s = $('#split'); s.onpointerdown = e => { s.setPointerCapture(e.pointerId); s.onpointermove = m => { const r = stage.getBoundingClientRect(); app.split = clamp((m.clientX - r.left) / r.width, .02, .98); draw(); }; }; s.onpointerup = () => s.onpointermove = null; s.onkeydown = e => { const d = { ArrowLeft: -.02, ArrowRight: .02 }[e.key]; if (d) { e.stopPropagation(); app.split = clamp(app.split + d, .02, .98); draw(); } }; }
+const toggleClip = () => { app.clip = !app.clip; $('#b-clip').setAttribute('aria-pressed', app.clip); draw(); }; $('#b-clip').onclick = toggleClip;
+const surround = c => { document.documentElement.style.setProperty('--surround', c); press($('#surround'), 's', c); localStorage.setItem('gz.surround', c); };
+$('#surround').onclick = e => e.target.dataset.s && surround(e.target.dataset.s); surround(localStorage.getItem('gz.surround') || '#474747');
+$('#b-undo').onclick = () => app.step(-1); $('#b-redo').onclick = () => app.step(1);
+let clipboard = null;
+function copyEdit() { clipboard = lookOnly(clone(app.current.edit)); app.said('調整をコピーしました(切り抜きと部分補正を除く)'); }
+function pasteEdit() { if (!clipboard) return app.said('先に「調整をコピー」を押してください'); app.commit({ ...clone(app.current.edit), ...clone(clipboard) }, '調整を貼り付け'); }
+addEventListener('keydown', e => {
+  if (!app.current || document.querySelector('dialog[open]') || e.target.matches('input[type=text],select')) return; const c = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
+  const next = d => { const i = app.photos.indexOf(app.current) + d; if (app.photos[i]) app.open(app.photos[i]); };
+  const f = c ? { z: () => app.step(e.shiftKey ? 1 : -1), y: () => app.step(1), e: openExport, c: () => getSelection().isCollapsed && copyEdit(), v: pasteEdit }[k] : e.altKey ? null : { '\\': () => hold(true), '¥': () => hold(true), j: toggleClip, z: () => zoomTo(app.view.fit ? 1 : 0), r: () => setTab(app.tab === 'crop' ? 'adjust' : 'crop'), m: () => setTab(app.tab === 'mask' ? 'adjust' : 'mask'), escape: () => { app.picking = false; setTab('adjust'); }, ...(e.target.matches('input[type=range],[role=slider]') ? {} : { arrowleft: () => next(-1), arrowright: () => next(1) }) }[k];
+  if (f) { e.preventDefault(); f(); }
+});
+addEventListener('keyup', e => ['\\', '¥'].includes(e.key) && hold(false));
+new ResizeObserver(draw).observe(stage);
+
+/* ---------- 開く ---------- */
+const pick = () => $('#file').click(); $('#b-open').onclick = $('#w-open').onclick = pick; $('#file').onchange = e => { addFiles(e.target.files); e.target.value = ''; };
+$('#w-sample').onclick = async e => { const b = e.currentTarget; b.disabled = true; b.textContent = '読み込んでいます'; try { const r = await fetch('samples/lake.dng'); if (!r.ok) throw 0; await addFiles([new File([await r.blob()], 'サンプル.dng')]); } catch { b.textContent = '読み込めませんでした。もう一度試す'; } b.disabled = false; };
+let depth = 0; const hasFiles = e => e.dataTransfer?.types.includes('Files');
+addEventListener('dragenter', e => { if (hasFiles(e)) { depth++; $('#drop').hidden = false; } }); addEventListener('dragleave', e => { if (hasFiles(e) && --depth <= 0) { depth = 0; $('#drop').hidden = true; } }); addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', async e => { e.preventDefault(); depth = 0; $('#drop').hidden = true; const out = [], walk = async n => { if (n.isFile) out.push(await new Promise((r, j) => n.file(r, j))); else if (n.isDirectory) { const rd = n.createReader(); for (;;) { const l = await new Promise((r, j) => rd.readEntries(r, j)); if (!l.length) break; for (const x of l) await walk(x); } } }; const items = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry?.()).filter(Boolean), files = [...e.dataTransfer.files]; if (items.length) for (const i of items) await walk(i); addFiles(out.length ? out : files); });
+
+/* ---------- 書き出し ---------- */
+const ex = { format: 'jpeg', quality: 92, longEdge: null };
+function openExport() { if (!app.current?.tex) return; exInfo(); $('#ex-allf').hidden = app.photos.length < 2; $('#d-export').showModal(); }
+const exInfo = () => { const [w, h] = outputSize(app.current, app.current.edit), k = ex.longEdge ? Math.min(1, ex.longEdge / Math.max(w, h)) : 1; $('#ex-info').textContent = `${Math.round(w * k)} × ${Math.round(h * k)}px、sRGB`; };
+$('#b-export').onclick = openExport; $('#ex-format').onclick = e => { const f = e.target.dataset.f; if (f) { ex.format = f; press($('#ex-format'), 'f', f); $('#ex-qf').hidden = f !== 'jpeg'; } }; $('#ex-q').oninput = e => { ex.quality = +e.target.value; $('#ex-qo').textContent = ex.quality; }; $('#ex-size').onchange = e => { ex.longEdge = +e.target.value || null; exInfo(); };
+$('#ex-go').onclick = async () => {
+  const b = $('#ex-go'), start = app.current, list = $('#ex-all').value === 'all' && app.photos.length > 1 ? [...app.photos] : [start]; b.disabled = true; let n = 0;
+  try { for (const p of list) { if (!p.tex) await app.open(p); if (!p.tex) continue; b.textContent = '細部の現像を待っています'; await app.untilFull(p); const r = await exportPhoto(app.engine, p, clone(p.edit), ex, q => b.textContent = `${list.length > 1 ? `${n + 1}/${list.length}枚目 ` : ''}${Math.round(q * 100)}%`); download(r); n++; } if (list.length > 1) await app.open(start); $('#d-export').close(); app.said(n > 1 ? `${n}枚を書き出しました` : n ? '書き出しました' : '書き出せる写真がありませんでした'); }
+  catch (e) { console.error(e); $('#ex-info').textContent = `書き出せませんでした。大きさを小さくしてもう一度試してください(${e.message})`; } b.disabled = false; b.textContent = '書き出す';
+};
+
+/* ---------- AI接続 ---------- */
+app.agent = new Agent(app); let connectedOnce = false;
+const HOW = {
+  claude: () => '<ol><li>Claudeの「カスタマイズ」から「コネクタ」を開く</li><li>「カスタムコネクタを追加」を選び、上のURLを貼って追加する</li><li>チャットで「Genzoyaの写真を自然に仕上げて」と頼む</li></ol>',
+  chatgpt: () => '<ol><li>ChatGPTの設定で「アプリ」(または「コネクタ」)の詳細設定を開き、開発者モードを有効にする</li><li>新しいアプリを作成し、上のURLを貼る。認証は「なし」を選ぶ</li><li>チャットでGenzoyaを選び、「写真を自然に仕上げて」と頼む</li></ol><p class="small" style="margin:8px 0 0">プランによっては、AIが見るだけで調整はできない場合があります。</p>',
+  code: u => `<p style="margin:0 0 4px">ターミナルで次を実行します。</p><code>claude mcp add --transport http genzoya ${u}</code>`,
+};
+let how = 'claude'; const link = app.link = new Link(RELAY, app.agent, (s, tool, retry) => {
+  document.body.dataset.link = s; const on = s !== 'off' && s !== 'replaced'; $('#b-ai span').textContent = s === 'ready' ? 'AI接続中' : s === 'working' ? 'AIが作業中' : s === 'connecting' ? '接続しています' : 'AIとつなぐ';
+  $('#ai-off').hidden = on || !RELAY; $('#ai-none').hidden = !!RELAY; $('#ai-on').hidden = !on; if (s === 'ready') connectedOnce = true;
+  $('#ai-state').textContent = s === 'ready' || s === 'working' ? 'AIからの依頼を待っています。' : retry ? '中継サーバーにつながりません。自動でつなぎ直しています。' : '接続しています。';
+  if (s === 'replaced') app.said('別のタブでAI接続を始めたため、このタブの接続を切りました'); if (on) { $('#ai-url').value = link.url; $('#ai-how').innerHTML = HOW[how](link.url); localStorage.setItem('gz.ai', '1'); }
+});
+link.onState('off');
+$('#b-ai').onclick = () => $('#d-ai').showModal(); $('#ai-start').onclick = () => link.start(); $('#ai-stop').onclick = () => { localStorage.removeItem('gz.ai'); link.stop(); }; $('#ai-new').onclick = () => link.start(true);
+$('#ai-copy').onclick = async e => { const b = e.currentTarget; try { await navigator.clipboard.writeText(link.url); } catch { $('#ai-url').select(); document.execCommand('copy'); } b.textContent = 'コピーしました'; setTimeout(() => b.textContent = 'コピー', 1600); };
+$('#ai-app').onclick = e => { const a = e.target.dataset.a; if (a) { how = a; press($('#ai-app'), 'a', a); $('#ai-how').innerHTML = HOW[a](link.url); } };
+
+/* ---------- 起動 ---------- */
+try { app.engine = new Engine(canvas); zoomUI(); if (RELAY && localStorage.getItem('gz.ai')) link.start(); }
+catch (e) { console.error(e); $('#welcome .copy').replaceChildren(el('h1', { textContent: 'このブラウザでは動きません' }), el('p', { textContent: e.message })); }
+canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); app.said('GPUの処理が中断されました。ページを再読み込みしてください。編集内容は保存されています', true); });

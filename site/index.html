@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Genzoya – ブラウザで使うRAW現像</title>
+<meta name="description" content="インストール不要のRAW現像アプリ。写真はブラウザの中だけで処理し、ClaudeやChatGPTにURLを貼るだけで一緒に仕上げられます。">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' blob: https://*.workers.dev wss://*.workers.dev http://localhost:8787 ws://localhost:8787; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="css/app.css">
+<script type="module" src="js/main.js"></script>
+</head>
+<body class="empty">
+<header id="bar">
+  <strong id="brand">Genzoya</strong>
+  <button id="b-open">写真を開く</button>
+  <span id="photo-name"></span>
+  <span class="grow"></span>
+  <div class="needs group">
+    <button id="b-undo" title="元に戻す (Ctrl+Z)" aria-label="元に戻す"><svg viewBox="0 0 20 20"><path d="M7 4 3 8l4 4M3.5 8H12a4.5 4.5 0 0 1 0 9H8"/></svg></button>
+    <button id="b-redo" title="やり直す (Ctrl+Shift+Z)" aria-label="やり直す"><svg viewBox="0 0 20 20"><path d="m13 4 4 4-4 4M16.5 8H8a4.5 4.5 0 0 0 0 9h4"/></svg></button>
+  </div>
+  <button id="b-ai"><i class="lamp"></i><span>AIとつなぐ</span></button>
+  <button id="b-export" class="primary needs">書き出す</button>
+</header>
+<main>
+  <section id="stage" aria-label="写真">
+    <canvas id="view"></canvas>
+    <svg id="overlay"></svg>
+    <div id="split" hidden role="slider" tabindex="0" aria-label="比較の境目" aria-valuemin="0" aria-valuemax="100"><b>補正前</b><b>補正後</b></div>
+    <div id="welcome">
+      <div class="copy">
+        <h1>RAWを、ブラウザで現像する。</h1>
+        <p>写真をここにドロップしてください。処理はすべてこのブラウザの中で行い、写真をサーバーに送ることはありません。</p>
+        <div class="row"><button id="w-open" class="primary">写真を選ぶ</button><button id="w-sample">サンプルのRAWで試す</button></div>
+        <p class="small">ARW、CR2、CR3、NEF、RAF、DNG、ORF、RW2など、主要なカメラのRAWとJPEGに対応</p>
+      </div>
+    </div>
+    <div id="status" role="status" hidden></div>
+    <div id="ticket" role="status" hidden><p></p><button>元に戻す</button></div>
+    <div id="drop" hidden>ドロップして開く</div>
+  </section>
+  <footer id="under" class="needs">
+    <div id="viewbar">
+      <div class="seg" id="zoom"><button data-z="fit" title="全体を表示 (Z)">全体</button><button data-z="1" title="等倍で表示 (Z)">100%</button><button data-z="2">200%</button></div>
+      <div class="seg" id="compare"><button data-c="hold" title="押しているあいだ補正前を表示 (\)">補正前</button><button data-c="split" aria-pressed="false">左右で比較</button></div>
+      <button id="b-clip" aria-pressed="false" title="白とびを赤、黒つぶれを青で表示 (J)">白とび・黒つぶれ</button>
+      <span class="grow"></span>
+      <div id="surround" role="group" aria-label="写真のまわりの明るさ"><button data-s="#fff" style="--c:#fff" aria-label="白"></button><button data-s="#8f8f8f" style="--c:#8f8f8f" aria-label="明るいグレー"></button><button data-s="#474747" style="--c:#474747" aria-label="グレー"></button><button data-s="#000" style="--c:#000" aria-label="黒"></button></div>
+    </div>
+    <div id="film" role="listbox" aria-label="読み込んだ写真" aria-orientation="horizontal"></div>
+  </footer>
+</main>
+<aside id="panel" class="needs" aria-label="調整">
+  <div id="histo"><canvas></canvas><span id="zone"></span></div>
+  <div id="exif"></div>
+  <div id="tabs" role="tablist"></div>
+  <div id="pane" role="tabpanel"></div>
+</aside>
+<input type="file" id="file" multiple hidden>
+
+<dialog id="d-ai" aria-labelledby="ai-h">
+  <form method="dialog"><button class="close" aria-label="閉じる">閉じる</button></form>
+  <h2 id="ai-h">AIとつなぐ</h2>
+  <div id="ai-off"><p>専用のURLをClaudeやChatGPTに貼ると、AIがこの写真を見ながらスライダーを動かせるようになります。操作は画面にそのまま映り、いつでも元に戻せます。</p>
+    <p class="small">接続中、AIに渡るのは縮小した写真、撮影情報、調整の値です。RAWファイルと位置情報は渡しません。</p>
+    <button id="ai-start" class="primary">接続用のURLを作る</button></div>
+  <div id="ai-none" hidden><p>このサイトには、AI接続用の中継サーバーがまだ設定されていません。サイトの管理者は、READMEの「AI接続を有効にする」の手順で設定できます。</p></div>
+  <div id="ai-on" hidden>
+    <p id="ai-state" role="status"></p>
+    <div class="copyline"><input id="ai-url" readonly aria-label="接続用のURL"><button id="ai-copy" class="primary">コピー</button></div>
+    <div class="seg" id="ai-app"><button data-a="claude" aria-pressed="true">Claude</button><button data-a="chatgpt" aria-pressed="false">ChatGPT</button><button data-a="code" aria-pressed="false">Claude Code</button></div>
+    <div id="ai-how"></div>
+    <p class="small">このURLを知っている人は、写真を見て編集できます。人に見せないでください。使うあいだは、このタブを開いたままにします。</p>
+    <div class="row"><button id="ai-stop">接続を切る</button><button id="ai-new">URLを作り直す</button></div>
+  </div>
+</dialog>
+<dialog id="d-export" aria-labelledby="ex-h">
+  <form method="dialog"><button class="close" aria-label="閉じる">閉じる</button></form>
+  <h2 id="ex-h">書き出す</h2>
+  <div class="field"><span>形式</span><div class="seg" id="ex-format"><button data-f="jpeg" aria-pressed="true">JPEG</button><button data-f="png" aria-pressed="false">PNG</button><button data-f="tiff" aria-pressed="false">TIFF 16bit</button></div></div>
+  <div class="field" id="ex-qf"><label for="ex-q">画質</label><input type="range" id="ex-q" min="50" max="100" value="92"><output id="ex-qo">92</output></div>
+  <div class="field"><label for="ex-size">大きさ</label><select id="ex-size"><option value="">元の大きさ</option><option value="4096">長辺 4096px</option><option value="2560">長辺 2560px</option><option value="2048">長辺 2048px</option><option value="1080">長辺 1080px</option></select></div>
+  <div class="field" id="ex-allf"><label for="ex-all">対象</label><select id="ex-all"><option value="one">この写真だけ</option><option value="all">読み込んだ写真すべて</option></select></div>
+  <p class="small" id="ex-info"></p>
+  <button id="ex-go" class="primary">書き出す</button>
+</dialog>
+</body>
+</html>

@@ -1,0 +1,4 @@
+// 開発用の静的サーバー: node tools/serve.mjs
+import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path'; import { fileURLToPath } from 'node:url';
+const root = fileURLToPath(new URL('../site/', import.meta.url)), T = { html: 'text/html; charset=utf-8', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm', jpg: 'image/jpeg', svg: 'image/svg+xml' };
+http.createServer((q, r) => { const f = path.join(root, decodeURIComponent(q.url.split('?')[0]).replace(/\/$/, '/index.html')); if (!f.startsWith(root) || !fs.existsSync(f)) { r.writeHead(404).end(); return; } r.writeHead(200, { 'content-type': T[f.split('.').pop()] ?? 'application/octet-stream', 'cache-control': 'no-store' }); fs.createReadStream(f).pipe(r); }).listen(5173, '127.0.0.1', () => console.log('http://localhost:5173'));
