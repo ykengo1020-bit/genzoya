@@ -27,7 +27,8 @@
 </header>
 <main>
   <section id="stage" aria-label="写真">
-    <canvas id="view"></canvas>
+    <canvas id="view" role="img" aria-labelledby="facts"></canvas>
+    <p id="facts" class="sr"></p>
     <svg id="overlay"></svg>
     <div id="split" hidden role="slider" tabindex="0" aria-label="比較の境目" aria-valuemin="0" aria-valuemax="100"><b>補正前</b><b>補正後</b></div>
     <div id="welcome">

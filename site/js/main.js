@@ -2,7 +2,7 @@ import { PARAM, COLORS, PRESETS, MASK_PARAMS, MASK_SHAPE, MASK_TYPES, MAX_MASKS,
 import { Engine, effectiveCrop, outputSize, oriented, FULL } from './engine.js';
 import { load, readThumb, isRaw, isPhoto } from './decode.js';
 import { exportPhoto, download } from './export.js';
-import { Agent, Link, describe, beforeEdit } from './agent.js';
+import { Agent, Link, describe, beforeEdit, toneStats } from './agent.js';
 import { curveLUT, GREY } from './color.js';
 import { RELAY } from './config.js';
 
@@ -45,7 +45,7 @@ function paint() {
   paintOverlay(L); stats();
 }
 let statT = 0, statLast = 0;
-function stats() { clearTimeout(statT); const run = () => { statLast = performance.now(); const p = app.current; if (!p?.tex) return; const [w, h] = outputSize(p, p.edit), k = 256 / Math.max(w, h); app.px = app.engine.read(p, app.before ? beforeEdit(p) : p.edit, Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)), FULL, { slot: 'H' }); histogram(); }; const wait = 70 - (performance.now() - statLast); wait <= 0 ? run() : statT = setTimeout(run, wait); }
+function stats() { clearTimeout(statT); const run = () => { statLast = performance.now(); const p = app.current; if (!p?.tex) return; const [w, h] = outputSize(p, p.edit), k = 256 / Math.max(w, h); app.px = app.engine.read(p, app.before ? beforeEdit(p) : p.edit, Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)), FULL, { slot: 'H' }); histogram(); const t = toneStats(app.px); $('#facts').textContent = `${p.name}、${w}×${h}px。明るさの平均 ${t.mean}/255、白とび ${t.whiteClippedPct}%、黒つぶれ ${t.blackClippedPct}%`; }; const wait = 70 - (performance.now() - statLast); wait <= 0 ? run() : statT = setTimeout(run, wait); }
 
 /* ---------- 編集と履歴 ---------- */
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -124,12 +124,14 @@ function film() {
 let widgets = [];
 const TRACKS = { temp: 'linear-gradient(90deg,#4f86d9,#b9b9b9,#e0b23e)', tint: 'linear-gradient(90deg,#4fae5c,#b9b9b9,#c45bb5)' };
 const HUES = 'linear-gradient(90deg,#e5484d,#e0c23a,#46b85c,#3fbcc4,#4a74e0,#c14fc7,#e5484d)';
-function slider(q, get, set, commit, { track, label } = {}) {
-  const r = el('input', { type: 'range', min: q.min, max: q.max, step: q.step, ariaLabel: label ?? q.label }), t = el('input', { type: 'text', inputMode: 'decimal', ariaLabel: `${label ?? q.label}の数値` }), l = el('label', { textContent: label ?? q.label, title: 'ダブルクリックで初期値に戻す' }), row = el('div', { className: 'sl' }, l, r, t);
+function slider(q, get, set, commit, { track, label, name = label ?? q.label } = {}) {
+  const r = el('input', { type: 'range', min: q.min, max: q.max, step: q.step, ariaLabel: name }), t = el('input', { type: 'text', inputMode: 'decimal', ariaLabel: `${name}の数値(${q.min}〜${q.max})` }), l = el('label', { textContent: label ?? q.label, title: 'ダブルクリックで初期値に戻す' }), row = el('div', { className: 'sl' }, l, r, t);
   const base = () => q.def ?? app.current?.profile?.asShot[q.key] ?? (q.key === 'temp' ? 5500 : 0), pos = v => (v - q.min) / (q.max - q.min) * 100;
   if (track) r.style.setProperty('--track', track);
   // 色温度は低い側ほど細かく効くよう、ミレッドで割り振る
   const mired = q.key === 'temp' && q.min === 2000, toR = v => mired ? q.min + (1 / q.min - 1 / v) / (1 / q.min - 1 / q.max) * (q.max - q.min) : v, fromR = x => mired ? Math.round(1 / (1 / q.min - (x - q.min) / (q.max - q.min) * (1 / q.min - 1 / q.max)) / q.step) * q.step : x;
+  // 色温度のつまみは内部の目盛りがKと一致しないので、読み上げやAIには数値欄だけを見せる
+  if (mired) { r.ariaHidden = 'true'; r.tabIndex = -1; r.ariaLabel = `${name}のつまみ(目盛りはKではない。値は数値欄に入れる)`; }
   const refresh = () => { const raw = get(), v = raw ?? base(); r.value = toR(v); const a = pos(clamp(base(), q.min, q.max)), b = pos(toR(v)); r.style.setProperty('--a', Math.min(a, b) + '%'); r.style.setProperty('--b', Math.max(a, b) + '%'); if (document.activeElement !== t) t.value = q.step < .1 ? v.toFixed(2) : q.step < 1 ? v.toFixed(1) : Math.round(v); if (q.min < 0 && v > 0 && document.activeElement !== t) t.value = '+' + t.value; row.classList.toggle('changed', raw !== q.def); };
   r.oninput = () => { app.dragging = true; set(+(+fromR(+r.value)).toFixed(3)); refresh(); }; r.onchange = () => { app.dragging = false; commit(); };
   t.onfocus = () => t.select(); t.onchange = () => { const v = parseFloat(t.value.replace('−', '-').replace(/[^\d.+-]/g, '')); if (Number.isFinite(v)) { set(clamp(v, q.min, q.max)); commit(); } t.blur(); refresh(); };
@@ -173,15 +175,31 @@ function paneAdjust(p) {
     section('mixer', 'カラーミキサー', COLORS.flatMap(([c]) => ['hue' + c, 'sat' + c, 'lum' + c]), () => {
       const names = { hue: '色相', sat: '彩度', lum: '輝度' };
       return [el('div', { className: 'tools' }, ...Object.entries(names).map(([k, n]) => button(n, () => { app.mixer = k; rebuild(); }, app.mixer === k))), ...COLORS.map(([c, ja, h], i) => {
-        const at = d => `oklch(.68 .15 ${h + d})`; return P(app.mixer + c, { label: ja, track: { hue: `linear-gradient(90deg,${at(-34)},${at(0)},${at(34)})`, sat: `linear-gradient(90deg,oklch(.68 0 0),oklch(.68 .19 ${h}))`, lum: `linear-gradient(90deg,oklch(.3 .08 ${h}),oklch(.88 .09 ${h}))` }[app.mixer] });
+        const at = d => `oklch(.68 .15 ${h + d})`; return P(app.mixer + c, { label: ja, name: `${ja}の${names[app.mixer]}`, track: { hue: `linear-gradient(90deg,${at(-34)},${at(0)},${at(34)})`, sat: `linear-gradient(90deg,oklch(.68 0 0),oklch(.68 .19 ${h}))`, lum: `linear-gradient(90deg,oklch(.3 .08 ${h}),oklch(.88 .09 ${h}))` }[app.mixer] });
       })];
     }),
-    section('grade', 'カラーグレーディング', ['Shadow', 'Mid', 'High'].flatMap(z => [`grade${z}Hue`, `grade${z}Sat`]), () => [['Shadow', 'シャドウ'], ['Mid', '中間調'], ['High', 'ハイライト']].flatMap(([z, n]) => [P(`grade${z}Hue`, { label: `${n}の色`, track: HUES }), P(`grade${z}Sat`, { label: '強さ' })])),
+    section('grade', 'カラーグレーディング', ['Shadow', 'Mid', 'High'].flatMap(z => [`grade${z}Hue`, `grade${z}Sat`]), () => [['Shadow', 'シャドウ'], ['Mid', '中間調'], ['High', 'ハイライト']].flatMap(([z, n]) => [P(`grade${z}Hue`, { label: `${n}の色`, track: HUES }), P(`grade${z}Sat`, { label: '強さ', name: `${n}の強さ` })])),
     section('detail', 'ディテール', D, () => D.map(k => P(k))),
     section('effect', '効果', X, () => X.map(k => P(k))),
     section('lens', 'レンズ', ['distortion'], () => [P('distortion')]),
+    section('bulk', 'まとめて入力', [], bulkUI),
     el('div', { className: 'tools', style: 'padding-top:14px' }, button('調整をコピー', copyEdit), button('貼り付け', pasteEdit), button('すべてリセット', () => app.commit(defaults(p.kind), 'すべてリセット'))),
   ];
+}
+// 「露光量 +0.5」のような行か、JSONを受け取る。人にもAIにも使える
+const NAMES = {}; for (const [k, q] of Object.entries(PARAM)) { NAMES[k.toLowerCase()] = k; if (!/^(hue|sat|lum)[A-Z]|^grade/.test(k)) NAMES[q.label] = k; }
+for (const [c, ja] of COLORS) for (const [m, n] of [['hue', '色相'], ['sat', '彩度'], ['lum', '輝度']]) NAMES[`${ja}の${n}`] = m + c;
+for (const [z, n] of [['Shadow', 'シャドウ'], ['Mid', '中間調'], ['High', 'ハイライト']]) { NAMES[`${n}の色`] = `grade${z}Hue`; NAMES[`${n}の強さ`] = `grade${z}Sat`; }
+function parseBulk(t) {
+  t = t.trim(); if (!t) throw new Error('調整する項目を入力してください'); if (t.startsWith('{')) { try { return JSON.parse(t); } catch { throw new Error('JSONの書き方が正しくありません'); } }
+  return Object.fromEntries(t.normalize('NFKC').split(/[\n,、;]+/).map(x => x.trim()).filter(Boolean).map(x => { const m = x.match(/^(.+?)[\s:=]*([+\-−]?\d+(?:\.\d+)?)\s*(?:K|%|EV)?$/i), k = m && NAMES[m[1].trim().toLowerCase()]; if (!k) throw new Error(`「${x}」がわかりません。「露光量 +0.5」のように書いてください`); return [k, +m[2].replace('−', '-')]; }));
+}
+app.set = settings => { const p = app.agent.need(); app.commit(merge(p.edit, settings), 'まとめて入力'); return { ...app.agent.info(p, p.edit), statistics: toneStats(app.engine.read(p, p.edit, 256, 256)) }; };
+function bulkUI() {
+  const t = el('textarea', { rows: 4, value: app.bulk ?? '', ariaLabel: 'まとめて入力。1行に1項目、またはJSON', placeholder: '露光量 +0.5\nハイライト -40\n色温度 6200', oninput: () => app.bulk = t.value }), msg = el('p', { className: 'hint', textContent: app.bulkMsg ?? '1行に1項目ずつ、または {"exposure":0.5} の形で書きます。値は足し算ではなく、設定後の値です。' }); msg.setAttribute('role', 'status');
+  const go = () => { app.bulk = t.value; const before = clone(app.current.edit); try { const v = parseBulk(t.value); app.set(v); app.bulkMsg = `適用しました: ${describe(before, app.current.edit)}`; } catch (e) { app.bulkMsg = `適用できませんでした: ${e.message}`; } rebuild(); };
+  t.onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); go(); } };
+  return [t, el('div', { className: 'tools', style: 'margin-top:8px' }, button('まとめて適用', go)), msg];
 }
 const ASPECTS = [['free', '自由', 0], ['orig', '元の比率', -1], ['1', '1:1', 1], ['3:2', '3:2', 3 / 2], ['4:3', '4:3', 4 / 3], ['5:4', '5:4', 5 / 4], ['16:9', '16:9', 16 / 9]];
 function aspectOf(p) { const a = ASPECTS.find(x => x[0] === app.aspect)[2], [W, H] = oriented(p, p.edit); if (!a) return 0; if (a < 0) return W / H; return app.tall ? 1 / a : a; }
@@ -304,7 +322,7 @@ let clipboard = null;
 function copyEdit() { clipboard = lookOnly(clone(app.current.edit)); app.said('調整をコピーしました(切り抜きと部分補正を除く)'); }
 function pasteEdit() { if (!clipboard) return app.said('先に「調整をコピー」を押してください'); app.commit({ ...clone(app.current.edit), ...clone(clipboard) }, '調整を貼り付け'); }
 addEventListener('keydown', e => {
-  if (!app.current || document.querySelector('dialog[open]') || e.target.matches('input[type=text],select')) return; const c = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
+  if (!app.current || document.querySelector('dialog[open]') || e.target.matches('input[type=text],textarea,select')) return; const c = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
   const next = d => { const i = app.photos.indexOf(app.current) + d; if (app.photos[i]) app.open(app.photos[i]); };
   const f = c ? { z: () => app.step(e.shiftKey ? 1 : -1), y: () => app.step(1), e: openExport, c: () => getSelection().isCollapsed && copyEdit(), v: pasteEdit }[k] : e.altKey ? null : { '\\': () => hold(true), '¥': () => hold(true), j: toggleClip, z: () => zoomTo(app.view.fit ? 1 : 0), r: () => setTab(app.tab === 'crop' ? 'adjust' : 'crop'), m: () => setTab(app.tab === 'mask' ? 'adjust' : 'mask'), escape: () => { app.picking = false; setTab('adjust'); }, ...(e.target.matches('input[type=range],[role=slider]') ? {} : { arrowleft: () => next(-1), arrowright: () => next(1) }) }[k];
   if (f) { e.preventDefault(); f(); }

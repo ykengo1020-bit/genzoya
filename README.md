@@ -38,6 +38,14 @@ GitHub PagesだけではMCPサーバーを動かせないので、中継をCloud
 2. 表示された `https://genzoya-mcp.….workers.dev` を `site/js/config.js` の `PRODUCTION` に書く
 3. pushする(`workers.dev` 以外のドメインを使う場合は `site/index.html` のCSPにも追加する)
 
+## Claude in Chromeなど、画面を操作するAIで使う
+
+接続用のURLは不要。サイトを開いて頼むだけでよい。
+
+- 「調整」タブの一番下の「まとめて入力」に `露光量 +0.5` のような行かJSONを書くと、一度に適用できる
+- ページのJavaScriptからは `genzoya.set({ exposure: 0.5, highlights: -40 })`。適用後の設定と明るさの統計が返る
+- 項目名と範囲は `site/js/params.js` を参照
+
 ## 安全のしくみ
 
 - 接続URLは推測できない128bitのID。URLを知る人は写真の縮小版を見て編集できるため、秘密として扱う。「URLを作り直す」で無効にできる
