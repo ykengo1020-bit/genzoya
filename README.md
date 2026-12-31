@@ -2,6 +2,8 @@
 
 ブラウザだけで動くRAW現像アプリ。写真はブラウザの中で処理し、ClaudeやChatGPTにはURLを貼るだけでつながります。
 
+**使う: https://ykengo1020-bit.github.io/genzoya/**
+
 ## 構成
 
 | 場所 | 役割 |
