@@ -138,10 +138,10 @@ export class Engine {
   }
   /**
    * 1枚を現像する。rect は切り抜き後の座標での描画範囲。
-   * opt: { clip, showMask, frame(切り抜き前の全体を描く), dst, vp, seed }
+   * opt: { clip, showMask, frame(切り抜き前の全体を描く), dst, vp, seed, map(明るさの地図を共有する枠) }
    */
   render(photo, e, rect, w, h, opt = {}) {
-    const gl = this.gl, F = this.fullFloat ? gl.RGBA32F : gl.RGBA16F, slot = opt.slot ?? '';
+    const gl = this.gl, F = this.fullFloat ? gl.RGBA32F : gl.RGBA16F, slot = opt.slot ?? '', mslot = opt.map ?? slot;
     const [W, H] = oriented(photo, e), crop = opt.frame ? FULL : effectiveCrop(e, W, H);
     const scale = crop.w * rect.w * W / w; // 出力1pxあたりの元画像px
     const geo = JSON.stringify([photo.id, photo.version, crop, e.angle, e.rotate, e.flipH, e.distortion, e.temp, e.tint]);
@@ -153,13 +153,13 @@ export class Engine {
       const d = this.target('nr' + slot, w, h); this.pass('noise', { uTex: g, uPx: [Math.max(1 / scale, 0.7) / w, Math.max(1 / scale, 0.7) / h], uL: nl * Math.min(1, 1.6 / scale), uC: nc }, d); return d;
     });
     const ratio = crop.w * W / (crop.h * H), mw = Math.max(8, Math.round(ratio >= 1 ? 768 : 768 * ratio)), mh = Math.max(8, Math.round(ratio >= 1 ? 768 / ratio : 768));
-    const map = this.#cached('map' + slot, geo, () => {
+    const map = this.#cached('map' + mslot, geo, () => {
       const g = this.#geo(photo, e, crop, FULL, mw, mh, 'mapgeo'), l = this.target('maplog', mw, mh, F); this.pass('logmap', { uTex: g }, l);
       const big = this.#blur('mapbig', l, mw, mh, 22, F), small = this.#blur('mapsmall', l, mw, mh, 9, F);
       const ab = this.target('mapab', mw, mh, F); this.pass('guide', { uBig: big, uSmall: small }, ab);
-      const out = this.#blur('mapabb' + slot, ab, mw, mh, 8, F);
+      const out = this.#blur('mapabb' + mslot, ab, mw, mh, 8, F);
       const er = this.target('erode', mw >> 1, mh >> 1); this.pass('erode', { uTex: l, uPx: [2 / mw, 2 / mh] }, er);
-      return { ab: out, dark: this.#blur('dark' + slot, er, mw >> 1, mh >> 1, 8) };
+      return { ab: out, dark: this.#blur('dark' + mslot, er, mw >> 1, mh >> 1, 8) };
     });
     const texL = this.#cached('texl' + slot, linKey + (e.texture ? 1 : 0), () => {
       if (!e.texture) return lin;
@@ -201,6 +201,29 @@ export class Engine {
     const px = opt.deep ? new Float32Array(w * h * 4) : new Uint8ClampedArray(w * h * 4);
     gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fb); gl.readPixels(0, 0, w, h, gl.RGBA, opt.deep ? gl.FLOAT : gl.UNSIGNED_BYTE, px);
     return px;
+  }
+  /** read と同じ内容を、GPUの完了を待って画面を止めることなく読み出す */
+  async readAsync(photo, e, w, h, rect = FULL, opt = {}) {
+    const gl = this.gl, dst = this.target('out8', w, h, gl.RGBA8);
+    this.render(photo, e, rect, w, h, { slot: 'R', ...opt, dst });
+    const buf = gl.createBuffer(), px = new Uint8ClampedArray(w * h * 4);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf); gl.bufferData(gl.PIXEL_PACK_BUFFER, px.length, gl.STREAM_READ);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fb); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, 0); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    const f = this.fence(); while (!f.ready()) await new Promise(r => setTimeout(r, 4));
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf); gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, px); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null); gl.deleteBuffer(buf);
+    return px;
+  }
+  /** ここまでのGPU処理が終わったかを、待たずに調べる */
+  fence() {
+    const gl = this.gl, s = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0), t = performance.now(); let end = false; gl.flush();
+    return { t, ready: () => { if (!end && (!s || gl.isContextLost() || gl.clientWaitSync(s, 0, 0) !== gl.TIMEOUT_EXPIRED)) { end = true; if (s) gl.deleteSync(s); } return end; } };
+  }
+  /** 小さく描いてから画面へ引き伸ばす(ドラッグ中だけ使う) */
+  renderScaled(photo, e, rect, w, h, q, x, y, opt) {
+    const gl = this.gl, sw = Math.max(1, Math.round(w * q)), sh = Math.max(1, Math.round(h * q)), t = this.target('live', sw, sh, gl.RGBA8);
+    this.render(photo, e, rect, sw, sh, { ...opt, slot: 'L', map: '', dst: t });
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, t.fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.blitFramebuffer(0, 0, sw, sh, x, y + h, x + w, y, gl.COLOR_BUFFER_BIT, gl.LINEAR);
   }
   /** 大きな画像はタイルに分けて描き、GPUメモリを抑える */
   async tiles(photo, e, w, h, deep, onTile) {
