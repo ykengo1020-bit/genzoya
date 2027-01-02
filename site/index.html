@@ -30,6 +30,7 @@
     <canvas id="view" role="img" aria-labelledby="facts"></canvas>
     <p id="facts" class="sr"></p>
     <svg id="overlay"></svg>
+    <div id="ring" hidden></div>
     <div id="split" hidden role="slider" tabindex="0" aria-label="比較の境目" aria-valuemin="0" aria-valuemax="100"><b>補正前</b><b>補正後</b></div>
     <div id="welcome">
       <div class="copy">
@@ -85,6 +86,7 @@
   <div class="field" id="ex-qf"><label for="ex-q">画質</label><input type="range" id="ex-q" min="50" max="100" value="92"><output id="ex-qo">92</output></div>
   <div class="field"><label for="ex-size">大きさ</label><select id="ex-size"><option value="">元の大きさ</option><option value="4096">長辺 4096px</option><option value="2560">長辺 2560px</option><option value="2048">長辺 2048px</option><option value="1080">長辺 1080px</option></select></div>
   <div class="field" id="ex-allf"><label for="ex-all">対象</label><select id="ex-all"><option value="one">この写真だけ</option><option value="all">読み込んだ写真すべて</option></select></div>
+  <p class="small" id="ex-alpha" hidden>背景を透明のまま残せるのはPNGだけです。JPEGとTIFFでは、透明な所が白になります。</p>
   <p class="small" id="ex-info"></p>
   <button id="ex-go" class="primary">書き出す</button>
 </dialog>

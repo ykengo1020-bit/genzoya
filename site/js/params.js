@@ -29,6 +29,8 @@ export const PARAMS = [
   p('grainSize', '粒子サイズ', 10, 100, 30, 1, 'Film grain size'),
   p('distortion', 'ゆがみ補正', -100, 100, 0, 1, 'Manual barrel(+)/pincushion(-) lens correction'),
   p('angle', '傾き', -45, 45, 0, 0.1, 'Straighten in degrees, clockwise positive. The crop shrinks automatically to stay inside the photo'),
+  p('perspV', '縦の遠近', -100, 100, 0, 1, 'Vertical perspective. Negative widens the top: use it when a building photographed from below leans backwards'),
+  p('perspH', '横の遠近', -100, 100, 0, 1, 'Horizontal perspective. Negative widens the left side'),
   ...['Shadow', 'Mid', 'High'].flatMap((z, i) => [
     p(`grade${z}Hue`, '色相', 0, 360, 0, 1, `Colour grading hue for ${['shadows', 'midtones', 'highlights'][i]} (0 red, 60 yellow, 120 green, 180 cyan, 240 blue, 300 magenta)`),
     p(`grade${z}Sat`, '強さ', 0, 100, 0, 1, `Colour grading strength for ${['shadows', 'midtones', 'highlights'][i]}`),
@@ -50,14 +52,62 @@ export const MASK_PARAMS = [
   p('tint', '色かぶり補正', -100, 100, 0, 1, 'Relative: green(-) magenta(+)'),
   p('saturation', '彩度', -100, 100, 0, 1, 'Saturation'),
   p('clarity', '明瞭度', -100, 100, 0, 1, 'Midtone local contrast'),
+  p('blur', 'ぼかし(ボケ)', 0, 100, 0, 1, 'Lens-like background blur inside the mask. Pixels outside the mask do not bleed in'),
 ];
 export const MASK_SHAPE = [
-  p('feather', 'ぼかし', 0, 100, 50, 1, 'Edge softness of a radial mask'),
+  p('feather', '境目のぼかし', 0, 100, 50, 1, 'Edge softness of a radial, brushed or selection mask'),
   p('lumMin', '明るさの下限', 0, 100, 0, 1, 'Only affect tones brighter than this (0-100)'),
   p('lumMax', '明るさの上限', 0, 100, 100, 1, 'Only affect tones darker than this (0-100)'),
 ];
-export const MASK_TYPES = { linear: '線形グラデーション', radial: '円形グラデーション', luminance: '明るさの範囲' };
+export const MASK_TYPES = { linear: '線形グラデーション', radial: '円形グラデーション', luminance: '明るさの範囲', brush: 'ブラシ', area: '選択範囲' };
+export const HEAL_MODES = { fill: '自動で消す', heal: '見本をなじませる', clone: '見本をそのまま写す' };
+export const MAX_HEALS = 200, MAX_POINTS = 400;
+const points = v => { if (!Array.isArray(v) || !v.length || v.length > MAX_POINTS) throw new Error(`points must be 1-${MAX_POINTS} [x,y] pairs`); return v.map(q => { if (!Array.isArray(q) || q.length !== 2) throw new Error('points must be [x,y] pairs'); return q.map(x => +num(x, -1, 2, 'point').toFixed(5)); }); };
+const shortId = id => typeof id === 'string' && id ? id.slice(0, 12) : Math.random().toString(36).slice(2, 8);
+/** 「消す」の1筆。座標は回転や切り抜きをする前の元画像を0..1とする。r は長辺に対する半径 */
+export function cleanHeal(h) {
+  const mode = h.mode ?? 'fill'; if (!HEAL_MODES[mode]) throw new Error(`heal mode must be one of ${Object.keys(HEAL_MODES).join(', ')}`);
+  return { id: shortId(h.id), mode, r: +num(h.r, .0005, .25, 'r').toFixed(5), pts: points(h.pts), ...(mode === 'fill' ? {} : { dx: +num(h.dx, -1, 1, 'dx').toFixed(5), dy: +num(h.dy, -1, 1, 'dy').toFixed(5) }) };
+}
 export const MAX_MASKS = 8;
+
+/* ---- レイヤー ---- */
+export const BLENDS = { normal: '通常', multiply: '乗算', darken: '比較(暗)', burn: '焼き込み', screen: 'スクリーン', lighten: '比較(明)', dodge: '覆い焼き', overlay: 'オーバーレイ', softlight: 'ソフトライト', hardlight: 'ハードライト', difference: '差の絶対値', hue: '色相', saturation: '彩度', color: 'カラー', luminosity: '輝度' };
+export const LAYER_TYPES = { image: '写真', text: '文字', shape: '図形', fill: '塗りつぶし' };
+export const SHAPES = { rect: '四角', ellipse: '円', triangle: '三角', star: '星', bubble: '吹き出し', line: '線', arrow: '矢印' };
+export const FONTS = { gothic: 'ゴシック', mincho: '明朝', round: '丸ゴシック', pop: '太い見出し', serif: '欧文セリフ', script: '手書き風', mono: '等幅' };
+export const MAX_LAYERS = 40;
+const pick = (v, set, name) => { if (!Object.hasOwn(set, v)) throw new Error(`${name} must be one of ${Object.keys(set).join(', ')}`); return v; };
+const hex = (v, name) => { if (typeof v !== 'string' || !/^#[0-9a-f]{6}$/i.test(v)) throw new Error(`${name} must be a colour like #ff8800`); return v.toLowerCase(); };
+const asset = (v, name) => { if (v == null) return null; if (!/^[0-9a-f]{16}$/.test(v)) throw new Error(`${name} is not a stored item`); return v; };
+const R = (lo, hi, d = 4) => (v, k) => +num(v, lo, hi, k).toFixed(d), B = v => !!v;
+const COMMON = { name: v => String(v).slice(0, 40), on: B, under: B, opacity: R(0, 100, 1), blend: v => pick(v, BLENDS, 'blend'), x: R(-3, 4, 5), y: R(-3, 4, 5), rot: (v, k) => { const a = ((num(v, -3600, 3600, k) + 180) % 360 + 360) % 360 - 180; return +a.toFixed(2); }, mask: v => asset(v, 'mask'), maskInvert: B, maskFeather: R(0, 100, 1) };
+/** 重ねた写真を周りになじませる補正。どれも0なら元のまま */
+export const FIT = [['exposure', '明るさ', -3, 3, .05, 'Stops'], ['contrast', 'コントラスト', -100, 100, 1, 'Contrast'], ['blacks', '黒の浅さ', -100, 100, 1, 'Raise (+) blacks to match haze, or deepen (-)'], ['temp', '色温度', -100, 100, 1, 'Cooler (-) or warmer (+)'], ['tint', '色かぶり', -100, 100, 1, 'Green (-) or magenta (+)'], ['saturation', '彩度', -100, 100, 1, 'Saturation'],
+  ['blur', 'ぼけ', 0, 100, 1, 'Soften to match the focus of the photo'], ['grain', '粒子', 0, 100, 1, 'Add noise to match the photo'], ['edge', '縁の色残りを消す', 0, 100, 1, 'Trim and clean leftover background colour along a cut-out edge'], ['wrap', '光の回り込み', 0, 100, 1, 'Light from the background spills over the edge'], ['melt', '境目を溶かす', 0, 100, 1, 'Shift colours so the border disappears into the photo, like a patch. For pasted skin, sky, ground or walls; not for cut-out objects'], ['ground', '足元の影', 0, 100, 1, 'Contact shadow on the ground under the object']].map(([key, label, min, max, step, en]) => ({ key, label, min, max, step, def: 0, en }));
+const SHADOW = { shadow: R(0, 100, 1), shadowColor: hex, stroke: R(0, 100, 1), strokeColor: hex };
+// x,y は中心(切り抜き前の枠 0..1)。大きさはどれも写真の長辺に対する割合
+const LAYER = {
+  image: { src: v => asset(v, 'src'), w: R(.002, 10, 5), h: R(.002, 10, 5), flip: B, ...SHADOW, ...Object.fromEntries(FIT.map(q => [q.key, R(q.min, q.max, 2)])) },
+  text: { text: v => String(v).slice(0, 2000), font: v => pick(v, FONTS, 'font'), fontName: v => String(v).replace(/["'\\;{}]/g, '').slice(0, 60), size: R(.002, 2, 5), color: hex, bold: B, italic: B, align: v => pick(v, { left: 1, center: 1, right: 1 }, 'align'), vertical: B, leading: R(.6, 4, 2), spacing: R(-.5, 2, 3), ...SHADOW },
+  shape: { shape: v => pick(v, SHAPES, 'shape'), w: R(.002, 10, 5), h: R(.002, 10, 5), color: hex, filled: B, radius: R(0, 100, 1), ...SHADOW },
+  fill: { color: hex, gradient: B, color2: hex, fade: B, gradAngle: R(-360, 360, 1), radial: B },
+};
+const LAYER_DEF = { common: { name: '', on: true, under: false, opacity: 100, blend: 'normal', x: .5, y: .5, rot: 0, mask: null, maskInvert: false, maskFeather: 0 }, shadow: { shadow: 0, shadowColor: '#000000', stroke: 0, strokeColor: '#000000' },
+  image: { src: null, w: .5, h: .33, flip: false, ...Object.fromEntries(FIT.map(q => [q.key, 0])) }, text: { text: '文字', font: 'gothic', fontName: '', size: .07, color: '#ffffff', bold: true, italic: false, align: 'center', vertical: false, leading: 1.3, spacing: 0 },
+  shape: { shape: 'rect', w: .3, h: .2, color: '#ffffff', filled: true, radius: 0 }, fill: { color: '#ffffff', gradient: false, color2: '#000000', fade: false, gradAngle: 90, radial: false } };
+export const layerKeys = type => Object.keys({ ...COMMON, ...LAYER[type] });
+export function cleanLayer(l, base) {
+  const type = pick(base?.type ?? l.type, LAYER_TYPES, 'layer type'), F = { ...COMMON, ...LAYER[type] }, o = base ? clone(base) : { id: shortId(l.id), type, ...LAYER_DEF.common, ...(type === 'fill' ? {} : LAYER_DEF.shadow), ...LAYER_DEF[type] };
+  for (const k in F) if (l[k] !== undefined) o[k] = F[k](l[k], k);
+  if (type === 'image' && !o.src) throw new Error('image layers need a picture chosen by the person'); return o;
+}
+/* ---- 変形と背景の切り抜き ---- */
+export const WARPS = { push: '押し動かす', bloat: 'ふくらませる', pinch: 'すぼめる', twirl: '右に渦', untwirl: '左に渦', restore: '元に戻す' };
+export const MAX_WARPS = 300;
+export const cleanWarp = s => ({ id: shortId(s.id), tool: pick(s.tool, WARPS, 'warp tool'), r: +num(s.r, .003, .5, 'r').toFixed(5), k: +num(s.k ?? .5, .02, 1, 'k').toFixed(3), pts: points(s.pts) });
+export const cleanCut = c => c == null ? null : { mask: asset(c.mask, 'cut.mask') ?? (() => { throw new Error('cut.mask is required'); })(), invert: !!c.invert, feather: R(0, 100, 1)(c.feather ?? 0, 'feather'), shift: R(-100, 100, 1)(c.shift ?? 0, 'shift') };
+const cleanPersp = v => { if (v === null) return null; if (!Array.isArray(v) || v.length !== 9) throw new Error('persp must be 9 numbers'); return v.map(x => num(x, -1e4, 1e4, 'persp')); };
 
 const line = () => [[0, 0], [1, 1]];
 export function defaults(kind = 'raw') {
@@ -66,7 +116,7 @@ export function defaults(kind = 'raw') {
   e.monochrome = false; e.rotate = 0; e.flipH = false;
   e.crop = { x: 0, y: 0, w: 1, h: 1 };
   e.curve = { rgb: line(), r: line(), g: line(), b: line() };
-  e.masks = [];
+  e.persp = null; e.masks = []; e.heals = []; e.warp = []; e.layers = []; e.cut = null; e.sel = null;
   return e;
 }
 export const clone = o => structuredClone(o);
@@ -93,6 +143,8 @@ export function cleanMask(m, base) {
   for (const k of ['x0', 'y0', 'x1', 'y1', 'cx', 'cy']) if (m[k] !== undefined) o[k] = num(m[k], -1, 2, k);
   for (const k of ['rx', 'ry']) if (m[k] !== undefined) o[k] = num(m[k], 0.01, 2, k);
   for (const q of [...MASK_SHAPE, ...MASK_PARAMS]) if (m[q.key] !== undefined) o[q.key] = snap(num(m[q.key], q.min, q.max, q.key), q.step);
+  if (type === 'area') { o.area = asset(m.area ?? o.area, 'area'); if (!o.area) throw new Error('area masks need a selection'); if (!base && m.feather === undefined) o.feather = 0; }
+  if (type === 'brush') { const s = m.strokes ?? o.strokes ?? []; if (!Array.isArray(s) || s.length > 300) throw new Error('strokes must be an array of at most 300'); o.strokes = s.map(k => ({ r: +num(k.r, .001, .5, 'r').toFixed(5), ...(k.erase ? { erase: true } : {}), pts: points(k.pts) })); }
   if (m.name !== undefined) o.name = String(m.name).slice(0, 40);
   if (m.invert !== undefined) o.invert = !!m.invert;
   if (m.on !== undefined) o.on = !!m.on;
@@ -124,17 +176,27 @@ export function merge(edit, patch) {
     } else if (k === 'masks') {
       if (!Array.isArray(v) || v.length > MAX_MASKS) throw new Error(`masks must be an array of at most ${MAX_MASKS}`);
       e.masks = v.map(m => ({ ...cleanMask(m), ...(typeof m.id === 'string' ? { id: m.id.slice(0, 12) } : {}) }));
+    } else if (k === 'heals') {
+      if (!Array.isArray(v) || v.length > MAX_HEALS) throw new Error(`heals must be an array of at most ${MAX_HEALS}`);
+      e.heals = v.map(cleanHeal);
+    } else if (k === 'persp') e.persp = cleanPersp(v);
+    else if (k === 'cut') e.cut = cleanCut(v);
+    else if (k === 'sel') e.sel = asset(v, 'sel');
+    else if (k === 'warp' || k === 'layers') {
+      const max = k === 'warp' ? MAX_WARPS : MAX_LAYERS; if (!Array.isArray(v) || v.length > max) throw new Error(`${k} must be an array of at most ${max}`);
+      e[k] = v.map(k === 'warp' ? cleanWarp : l => cleanLayer(l));
     } else throw new Error(`Unknown setting "${k}". Valid: ${[...PARAMS.map(q => q.key), ...EXTRA].join(', ')}`);
   }
   return e;
 }
+const PARTS = ['persp', 'masks', 'heals', 'warp', 'layers', 'cut', 'sel'];
 /** 初期値と違う項目だけを返す(AIへの報告や保存用)。 */
 export function diff(e, base) {
   const o = {};
-  for (const k of [...PARAMS.map(q => q.key), ...EXTRA, 'masks']) if (JSON.stringify(e[k]) !== JSON.stringify(base[k])) o[k] = e[k];
+  for (const k of [...PARAMS.map(q => q.key), ...EXTRA, ...PARTS]) if (JSON.stringify(e[k]) !== JSON.stringify(base[k])) o[k] = e[k];
   return o;
 }
-const GEOMETRY = new Set(['angle', 'crop', 'rotate', 'flipH', 'distortion', 'masks']);
+const GEOMETRY = new Set(['angle', 'crop', 'rotate', 'flipH', 'distortion', 'perspV', 'perspH', ...PARTS]);
 export const lookOnly = o => Object.fromEntries(Object.entries(o).filter(([k]) => !GEOMETRY.has(k)));
 
 export const PRESETS = [

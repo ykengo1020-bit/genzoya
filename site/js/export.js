@@ -30,11 +30,12 @@ export async function exportPhoto(engine, photo, edit, o, onProgress = () => {})
   const base = photo.name.replace(/\.[^.]+$/, '');
   if (o.format === 'tiff') {
     const px = new Uint16Array(w * h * 3);
-    await engine.tiles(photo, edit, w, h, true, (d, W, P, x, y, tw, th, p) => { for (let j = 0; j < th; j++) for (let i = 0, a = ((j + P) * W + P) * 4, q = ((y + j) * w + x) * 3; i < tw; i++, a += 4, q += 3) { px[q] = d[a] * 65535 + .5; px[q + 1] = d[a + 1] * 65535 + .5; px[q + 2] = d[a + 2] * 65535 + .5; } onProgress(p); });
+    await engine.tiles(photo, edit, w, h, true, (d, W, P, x, y, tw, th, p) => { for (let j = 0; j < th; j++) for (let i = 0, a = ((j + P) * W + P) * 4, q = ((y + j) * w + x) * 3; i < tw; i++, a += 4, q += 3) for (let c = 0; c < 3; c++) px[q + c] = Math.min(1, d[a + c] * d[a + 3] + 1 - d[a + 3]) * 65535 + .5; onProgress(p); });
     return { blob: new Blob([tiffHead(w, h), px], { type: 'image/tiff' }), name: base + '.tif', w, h };
   }
   const cv = new OffscreenCanvas(w, h), c = cv.getContext('2d');
   await engine.tiles(photo, edit, w, h, false, (d, W, P, x, y, tw, th, p) => { c.putImageData(new ImageData(d, W, W), x - P, y - P, P, P, tw, th); onProgress(p); });
+  if (o.format !== 'png') { c.globalCompositeOperation = 'destination-over'; c.fillStyle = '#fff'; c.fillRect(0, 0, w, h); } // 透明な所は白にする
   let blob = await cv.convertToBlob({ type: o.format === 'png' ? 'image/png' : 'image/jpeg', quality: (o.quality ?? 92) / 100 });
   if (o.format !== 'png') blob = new Blob([blob.slice(0, 2), ...exif(photo.meta), blob.slice(2)], { type: 'image/jpeg' });
   return { blob, name: base + (o.format === 'png' ? '.png' : '.jpg'), w, h };

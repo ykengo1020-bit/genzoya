@@ -1,5 +1,8 @@
-import { PARAM, COLORS, PRESETS, MASK_PARAMS, MASK_SHAPE, MASK_TYPES, MAX_MASKS, defaults, merge, diff, lookOnly, cleanMask, clone } from './params.js';
-import { Engine, effectiveCrop, outputSize, oriented, FULL } from './engine.js';
+import { PARAM, COLORS, PRESETS, MASK_PARAMS, MASK_SHAPE, MASK_TYPES, MAX_MASKS, HEAL_MODES, MAX_HEALS, MAX_POINTS, cleanHeal, defaults, merge, diff, lookOnly, cleanMask, clone } from './params.js';
+import { Engine } from './engine.js';
+import { FULL, mapper, mul, hasPersp, effectiveCrop, outputSize, oriented } from './geom.js';
+import { Store, usedAssets } from './store.js';
+import { Studio } from './studio.js';
 import { load, readThumb, isRaw, isPhoto } from './decode.js';
 import { exportPhoto, download } from './export.js';
 import { Agent, Link, describe, beforeEdit, toneStats } from './agent.js';
@@ -16,7 +19,7 @@ const stage = $('#stage'), canvas = $('#view'), overlay = $('#overlay');
 const app = {
   photos: [], current: null, tab: 'adjust', dragging: false,
   view: { fit: true, scale: 1, x: .5, y: .5 }, clip: false, before: false, split: null, mask: null, showMask: false, picking: false, aspect: 'free', mixer: 'sat', grade: 'Shadow', curveCh: 'rgb',
-  open: {},
+  open: {}, size: { heal: 2, mask: 6, warp: 10, select: 4 }, healMode: 'fill', healSrc: null, healOff: null, srcPick: false, erase: false,
 };
 window.genzoya = app;
 
@@ -40,6 +43,8 @@ function paint() {
   const p = app.current, L = app.L = layout(), gl = app.engine.gl;
   const clear = () => { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); };
   if (!L) { painted = ''; clear(); paintOverlay(null); $('#split').hidden = true; return; }
+  // 「消す」は計算できた分から反映し、残りは裏で計算する
+  if (!app.engine.ensureHeals(p, app.before ? [] : p.edit.heals) && !p.loading && !p.healing) startHeal(p);
   // 枠や円の線は、写真の現像を待たずに必ず指へ追従させる
   paintOverlay(L);
   const splitOn = app.split !== null && !L.crop, sp = $('#split'); sp.hidden = !splitOn; if (splitOn) { sp.style.left = app.split * 100 + '%'; sp.setAttribute('aria-valuenow', Math.round(app.split * 100)); }
@@ -52,22 +57,28 @@ function paint() {
   }
   const q = app.dragging && !splitOn && !app.before ? QUALITY[qi] : 1, show = shownMask(p);
   // 切り抜き画面の写真は枠の位置に左右されないので、枠を動かすだけなら現像し直さない
-  const key = JSON.stringify([p.id, p.version, p.baseEV, L.crop ? { ...p.edit, crop: 0 } : p.edit, L, q, show, app.clip, app.before, splitOn && app.split]);
+  const e = L.crop ? { ...p.edit, crop: 0 } : p.edit, key = JSON.stringify([p.id, p.version, p.baseEV, app.store.version, { ...e, sel: 0 }, L, q, show, app.clip, app.before, splitOn && app.split]);
   if (key !== painted) {
     painted = key; clear();
     const x0 = Math.max(0, Math.round(L.x)), y0 = Math.max(0, Math.round(L.y)), x1 = Math.min(L.W, Math.round(L.x + L.w)), y1 = Math.min(L.H, Math.round(L.y + L.h));
-    const part = (e, a, b, slot) => { if (b <= a || y1 <= y0) return; const w = b - a, h = y1 - y0, r = { x: (a - L.x) / L.w, y: (y0 - L.y) / L.h, w: w / L.w, h: h / L.h }, opt = { frame: L.crop, clip: app.clip, showMask: show }; if (q < 1) app.engine.renderScaled(p, e, r, w, h, q, a, L.H - y1, opt); else app.engine.render(p, e, r, w, h, { ...opt, vp: [a, L.H - y1, w, h], slot }); };
+    const part = (e, a, b, slot) => { if (b <= a || y1 <= y0) return; const w = b - a, h = y1 - y0, r = { x: (a - L.x) / L.w, y: (y0 - L.y) / L.h, w: w / L.w, h: h / L.h }, opt = { frame: L.crop, clip: app.clip, showMask: show, checker: !!e.cut, cell: 9 * L.dpr * (q < 1 ? q : 1) }; if (q < 1) app.engine.renderScaled(p, e, r, w, h, q, a, L.H - y1, opt); else app.engine.render(p, e, r, w, h, { ...opt, vp: [a, L.H - y1, w, h], slot }); };
+    const was = { ...beforeEdit(p), heals: p.edit.heals, warp: p.edit.warp };
     if (app.before) part(beforeEdit(p), x0, x1, 'B');
-    else if (splitOn) { const m = Math.round(clamp(app.split * L.W, x0, x1)); part(p.edit, m, x1, ''); part(beforeEdit(p), x0, m, 'B'); }
+    else if (splitOn) { const m = Math.round(clamp(app.split * L.W, x0, x1)); part(p.edit, m, x1, ''); part(was, x0, m, 'B'); }
     else part(p.edit, x0, x1, '');
     if (app.dragging) pending = app.engine.fence();
   }
   stats();
 }
+function startHeal(p) {
+  p.healing = (async () => { const t = setTimeout(() => p === app.current && app.said('消しています', true), 250); await app.engine.heal(p, () => p.edit.heals); clearTimeout(t); p.healing = null; if (p === app.current) { if ($('#status').textContent === '消しています') app.said(null); draw(); } if (p.tex) thumb(p); })();
+  return p.healing;
+}
+app.healed = async (p, e = p.edit) => { await app.store.ready(e); await app.untilFull(p); while (p.loading) await new Promise(r => setTimeout(r, 50)); if (p.healing) await p.healing; await app.engine.heal(p, () => e.heals); };
 let statT = 0, statLast = 0, statBusy = false, statKey = '';
 function stats() {
   clearTimeout(statT); if (statBusy || (app.dragging && app.tab === 'crop')) return; // 切り抜き中は離したときに1回だけ計算する
-  const p = app.current; if (!p?.tex) return; const key = JSON.stringify([p.id, p.version, p.baseEV, app.before, p.edit]); if (key === statKey) return;
+  const p = app.current; if (!p?.tex) return; const key = JSON.stringify([p.id, p.version, p.baseEV, app.store.version, app.before, { ...p.edit, sel: 0 }]); if (key === statKey) return;
   const wait = 70 - (performance.now() - statLast); if (wait > 0) { statT = setTimeout(stats, wait); return; }
   const [w, h] = outputSize(p, p.edit), k = 256 / Math.max(w, h); statLast = performance.now(); statBusy = true;
   app.engine.readAsync(p, app.before ? beforeEdit(p) : p.edit, Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)), FULL, { slot: 'H' }).then(px => {
@@ -83,14 +94,16 @@ app.commit = (edit, label, who = 'you', p = app.current) => {
   const what = describe(prev, edit), last = p.log[p.at];
   p.log.length = p.at + 1;
   // 同じ項目を続けて動かしたら1件にまとめる
-  if (who === 'you' && last.who === 'you' && p.at > 0 && Date.now() - last.t < 1500 && Object.keys(diff(edit, prev)).join() === last.keys) { last.edit = clone(edit); last.t = Date.now(); last.label = label || describe(p.log[p.at - 1].edit, edit); }
+  if (!app.single && who === 'you' && last.who === 'you' && p.at > 0 && Date.now() - last.t < 1500 && Object.keys(diff(edit, prev)).join() === last.keys) { last.edit = clone(edit); last.t = Date.now(); last.label = label || describe(p.log[p.at - 1].edit, edit); }
   else { p.log.push({ edit: clone(edit), label: label || what, what, who, t: Date.now(), keys: Object.keys(diff(edit, prev)).join() }); if (p.log.length > 100) p.log.shift(); p.at = p.log.length - 1; }
-  p.edit = clone(edit); if (app.mask && p === app.current && !p.edit.masks.some(m => m.id === app.mask)) app.mask = null;
+  p.edit = clone(edit); if (p === app.current) lost(p);
   after(p); if (who === 'ai') ticket(label && !label.startsWith(what) ? `${label}(${what})` : label || what);
 };
 const done = label => app.current && app.commit(app.current.edit, label);
+const doneOne = label => { app.single = true; try { done(label); } finally { app.single = false; } };
 app.step = d => { const p = app.current; if (!p || !p.log[p.at + d]) return false; goto(p.at + d); return true; };
-function goto(i) { const p = app.current; $('#ticket').hidden = true; p.at = i; p.edit = clone(p.log[i].edit); if (!p.edit.masks.some(m => m.id === app.mask)) app.mask = null; after(p); }
+function goto(i) { const p = app.current; $('#ticket').hidden = true; p.at = i; p.edit = clone(p.log[i].edit); lost(p); after(p); }
+const lost = p => { if (!p.edit.masks.some(m => m.id === app.mask)) app.mask = null; if (!p.edit.layers.some(l => l.id === app.layer)) app.layer = null; };
 function after(p) {
   try { const d = diff(p.edit, defaults(p.kind)); Object.keys(d).length ? localStorage.setItem('gz.e.' + p.key, JSON.stringify(d)) : localStorage.removeItem('gz.e.' + p.key); } catch { /* 保存領域がなくても編集は続けられる */ }
   if (p === app.current) { draw(); rebuild(); } thumb(p);
@@ -123,7 +136,8 @@ async function addFiles(files) {
   await app.open(add[0] ?? app.photos.find(p => p.name === list[0].name));
 }
 app.open = async p => {
-  if (app.current !== p) { app.current = p; app.view = { ...app.view, fit: true }; app.mask = null; app.picking = false; }
+  if (app.current !== p) { app.current = p; app.view = { ...app.view, fit: true }; app.mask = app.layer = null; app.picking = false; app.studio.cancel(); }
+  app.store.ready(p.edit).then(n => n && p === app.current && app.said('重ねた写真か選択範囲の一部が、このブラウザに残っていません。作り直してください'));
   film(); rebuild(); draw(); $('#photo-name').textContent = p.name;
   if (p.tex) return;
   if (p.loading) return p.loading;
@@ -142,7 +156,7 @@ let recent = []; function evict() { recent = [app.current, ...recent.filter(p =>
 
 function setThumb(p, fn) { const c = p.canvas ??= el('canvas'); fn(c.getContext('2d')); p.thumb = c.toDataURL('image/jpeg', .8); const n = document.querySelector(`.cell[data-id="${p.id}"]`); if (n) { n.style.backgroundImage = `url(${p.thumb})`; n.classList.toggle('edited', edited(p)); } }
 const edited = p => Object.keys(diff(p.edit, defaults(p.kind))).length > 0;
-let thumbT; function thumb(p) { if (!p.tex) { film(); return; } clearTimeout(thumbT); thumbT = setTimeout(async () => { if (!p.tex) return; const [W, H] = outputSize(p, p.edit), k = 192 / Math.max(W, H), w = Math.max(1, Math.round(W * k)), h = Math.max(1, Math.round(H * k)), px = await app.engine.readAsync(p, p.edit, w, h, FULL, { slot: 'T' }); setThumb(p, c => { c.canvas.width = w; c.canvas.height = h; c.putImageData(new ImageData(px, w, h), 0, 0); }); }, 250); }
+let thumbT; function thumb(p) { if (!p.tex) { film(); return; } clearTimeout(thumbT); thumbT = setTimeout(async () => { if (!p.tex) return; const [W, H] = outputSize(p, p.edit), k = 192 / Math.max(W, H), w = Math.max(1, Math.round(W * k)), h = Math.max(1, Math.round(H * k)), px = await app.engine.readAsync(p, p.edit, w, h, FULL, { slot: 'T', checker: !!p.edit.cut, cell: 6 }); setThumb(p, c => { c.canvas.width = w; c.canvas.height = h; c.putImageData(new ImageData(px, w, h), 0, 0); }); }, 250); }
 function film() {
   $('#film').replaceChildren(...app.photos.map(p => { const b = el('button', { className: 'cell' + (edited(p) ? ' edited' : ''), title: p.name, onclick: () => app.open(p) }, el('span', { textContent: p.name })); b.dataset.id = p.id; b.setAttribute('role', 'option'); b.setAttribute('aria-selected', p === app.current); if (p.thumb) b.style.backgroundImage = `url(${p.thumb})`; return b; }));
   $('#film').querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -172,9 +186,9 @@ const sync = () => { for (const w of widgets) w(); };
 const button = (text, onclick, pressed) => { const b = el('button', { textContent: text, onclick }); if (pressed !== undefined) b.setAttribute('aria-pressed', !!pressed); return b; };
 
 /* ---------- 右パネル ---------- */
-const TABS = [['adjust', '調整'], ['crop', '切り抜き'], ['mask', '部分補正'], ['preset', 'プリセット'], ['log', '履歴']];
-$('#tabs').append(...TABS.map(([id, t]) => { const b = el('button', { textContent: t, onclick: () => setTab(id) }); b.dataset.t = id; b.setAttribute('role', 'tab'); return b; }));
-function setTab(id) { app.tab = id; app.picking = false; $('#pane').scrollTop = 0; rebuild(); draw(); }
+const TABS = [['adjust', '調整', 'M3 6h8m4 0h2M3 14h2m4 0h8M13 4v4M7 12v4'], ['preset', 'プリセット', 'M3 3h6v6H3zM11 3h6v6h-6zM3 11h6v6H3zM11 11h6v6h-6z'], ['crop', '切り抜き', 'M6 2v12h12M2 6h12v12'], ['warp', '変形', 'M3 4c5 2 9 2 14 0v12c-5-2-9-2-14 0zM10 5.500v9'], ['heal', '消す', 'm8 16-5-5 8-8 6 6-7 7zM6 8l6 6M8 16h9'], ['select', '選択', 'M3 6V3h3M9 3h2M14 3h3v3M17 9v2M17 14v3h-3M11 17H9M6 17H3v-3M3 11V9'], ['mask', '部分補正', 'M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM10 3v14M10 7h6M10 10h7M10 13h6'], ['layer', 'レイヤー', 'm10 3 8 4-8 4-8-4zM2.500 10.500 10 14l7.500-3.500M2.500 14 10 17.500 17.500 14'], ['log', '履歴', 'M3.500 7a7 7 0 1 1-.4 4.500M3 3v4h4M10 6v4l3 2']];
+$('#tabs').append(...TABS.map(([id, t, d]) => { const i = svg('svg', { viewBox: '0 0 20 20', 'aria-hidden': 'true' }); i.append(svg('path', { d })); const b = el('button', { onclick: () => setTab(id) }, i, el('span', { textContent: t })); b.dataset.t = id; b.setAttribute('role', 'tab'); return b; }));
+function setTab(id) { app.tab = id; app.picking = app.srcPick = false; app.hoverHeal = null; app.studio.cancel(); $('#pane').scrollTop = 0; rebuild(); draw(); $('#tabs').querySelector(`[data-t=${id}]`)?.scrollIntoView({ block: 'nearest', inline: 'center' }); }
 function section(id, title, keys, build, open = false) {
   const p = app.current, d0 = defaults(p.kind), d = el('details', { open: app.open[id] ?? open }), s = el('summary', { textContent: title });
   d.ontoggle = () => { app.open[id] = d.open; };
@@ -188,8 +202,8 @@ function rebuild() {
   const m = p.meta, f = v => v >= .4 ? `${+v.toFixed(1)}秒` : `1/${Math.round(1 / v)}秒`;
   $('#exif').replaceChildren(...(m ? [el('span', { textContent: m.camera, title: m.lens }), el('span', { textContent: [m.focal && `${m.focal}mm`, m.aperture && `f/${m.aperture}`, m.shutter && f(m.shutter), m.iso && `ISO ${m.iso}`].filter(Boolean).join('  ') })] : []));
   $('#b-undo').disabled = p.at === 0; $('#b-redo').disabled = p.at >= p.log.length - 1;
-  stage.classList.toggle('pick', app.picking);
-  const pane = $('#pane'), top = pane.scrollTop; pane.replaceChildren(...({ adjust: paneAdjust, crop: paneCrop, mask: paneMask, preset: panePreset, log: paneLog })[app.tab](p)); pane.scrollTop = top; sync();
+  stage.classList.toggle('pick', app.picking || app.srcPick); ringUI();
+  const pane = $('#pane'), top = pane.scrollTop; pane.replaceChildren(...({ adjust: paneAdjust, crop: paneCrop, heal: paneHeal, warp: app.studio.paneWarp, select: app.studio.paneSelect, layer: app.studio.paneLayer, mask: paneMask, preset: panePreset, log: paneLog })[app.tab](p)); pane.scrollTop = top; sync();
 }
 function paneAdjust(p) {
   const L = 'exposure contrast highlights shadows whites blacks'.split(' '), T = 'texture clarity dehaze'.split(' '), D = 'sharpen sharpenRadius noiseLuma noiseColor'.split(' '), X = 'vignette grain grainSize'.split(' ');
@@ -232,27 +246,41 @@ function bulkUI() {
 const ASPECTS = [['free', '自由', 0], ['orig', '元の比率', -1], ['1', '1:1', 1], ['3:2', '3:2', 3 / 2], ['4:3', '4:3', 4 / 3], ['5:4', '5:4', 5 / 4], ['16:9', '16:9', 16 / 9]];
 function aspectOf(p) { const a = ASPECTS.find(x => x[0] === app.aspect)[2], [W, H] = oriented(p, p.edit); if (!a) return 0; if (a < 0) return W / H; return app.tall ? 1 / a : a; }
 // 写真の向きを変えたとき、部分補正も一緒に動かす
-const mapMasks = (ms, f, swap) => ms.map(m => { const [x0, y0] = f(m.x0, m.y0), [x1, y1] = f(m.x1, m.y1), [cx, cy] = f(m.cx, m.cy); return { ...m, x0, y0, x1, y1, cx, cy, ...(swap ? { rx: m.ry, ry: m.rx } : {}) }; });
+const mapMasks = (ms, f, swap) => ms.map(m => { const [x0, y0] = f(m.x0, m.y0), [x1, y1] = f(m.x1, m.y1), [cx, cy] = f(m.cx, m.cy); return { ...m, x0, y0, x1, y1, cx, cy, ...(m.strokes ? { strokes: m.strokes.map(s => ({ ...s, pts: s.pts.map(q => f(...q)) })) } : {}), ...(swap ? { rx: m.ry, ry: m.rx } : {}) }; });
 const turnMasks = (ms, d) => mapMasks(ms, d > 0 ? (x, y) => [1 - y, x] : (x, y) => [y, 1 - x], true), flipMasks = ms => mapMasks(ms, (x, y) => [1 - x, y]);
+/** 写真を回転(d=1 右、-1 左)または左右反転(d=0)したときに、補正・レイヤー・遠近も同じだけ動かす */
+function reorient(e, d) {
+  const A = d > 0 ? [0, 1, 0, -1, 0, 0, 0, 0, 1] : d < 0 ? [0, -1, 0, 1, 0, 0, 0, 0, 1] : [-1, 0, 0, 0, 1, 0, 0, 0, 1], B = d ? [A[0], A[3], 0, A[1], A[4], 0, 0, 0, 1] : A, f = d > 0 ? (x, y) => [1 - y, x] : d < 0 ? (x, y) => [y, 1 - x] : (x, y) => [1 - x, y];
+  return { masks: d ? turnMasks(e.masks, d) : flipMasks(e.masks), layers: e.layers.map(l => { const [x, y] = f(l.x, l.y), wrap = a => (a > 180 ? a - 360 : a <= -180 ? a + 360 : a) || 0; return { ...l, x, y, rot: wrap(d ? l.rot + 90 * d : -l.rot), ...(l.type === 'fill' ? { gradAngle: wrap(d ? l.gradAngle + 90 * d : 180 - l.gradAngle) } : {}) }; }), persp: e.persp && mul(mul(B, e.persp), A), perspV: (d > 0 ? e.perspH : d < 0 ? -e.perspH : e.perspV) || 0, perspH: (d > 0 ? -e.perspV : d < 0 ? e.perspV : -e.perspH) || 0 };
+}
 function paneCrop(p) {
   // 比率を次々に選んでも枠が縮み続けないよう、自分で決めた枠を基準に合わせ直す
   const base = () => { const f = app.cropFit; return f && f.id === p.id && same(f.out, p.edit.crop) ? f.from : p.edit.crop; };
   const fitAspect = () => { const r = aspectOf(p); if (!r) return; const [W, H] = oriented(p, p.edit), from = clone(base()), cx = from.x + from.w / 2, cy = from.y + from.h / 2; let w = from.w, h = w * W / r / H; if (h > from.h) { h = from.h; w = h * H * r / W; } const out = { x: cx - w / 2, y: cy - h / 2, w, h }; app.cropFit = { id: p.id, from, out }; live({ crop: { ...out } }); done('切り抜きの比率'); };
-  const turn = d => { const c = p.edit.crop, r = (p.edit.rotate + (p.edit.flipH ? -d : d) + 360) % 360, k = d > 0 ? { x: 1 - c.y - c.h, y: c.x, w: c.h, h: c.w } : { x: c.y, y: 1 - c.x - c.w, w: c.h, h: c.w }; live({ rotate: r, crop: k, masks: turnMasks(p.edit.masks, d) }); done('回転'); };
-  const reset = () => { let ms = p.edit.masks; if (p.edit.flipH) ms = flipMasks(ms); for (let i = 0; i < p.edit.rotate; i += 90) ms = turnMasks(ms, -1); app.aspect = 'free'; live({ crop: { ...FULL }, angle: 0, rotate: 0, flipH: false, masks: ms }); done('切り抜きをリセット'); };
+  const turn = d => { const q = reorient(p.edit, Math.sign(d)), c = p.edit.crop, r = (p.edit.rotate + (p.edit.flipH ? -d : d) + 360) % 360, k = d > 0 ? { x: 1 - c.y - c.h, y: c.x, w: c.h, h: c.w } : { x: c.y, y: 1 - c.x - c.w, w: c.h, h: c.w }; live({ ...q, rotate: r, crop: k }); done('回転'); };
+  const reset = () => { let e = p.edit; if (e.flipH) e = { ...e, ...reorient(e, 0) }; for (let i = 0; i < p.edit.rotate; i += 90) e = { ...e, ...reorient(e, -1) }; app.aspect = 'free'; live({ ...e, crop: { ...FULL }, angle: 0, rotate: 0, flipH: false }); done('切り抜きをリセット'); };
   const size = el('p', { className: 'hint' }); widgets.push(() => { const [w, h] = outputSize(p, p.edit); size.textContent = p.tex ? `切り抜き後の大きさ ${w} × ${h}px` : ''; });
   return [el('p', { className: 'hint', textContent: '枠の角や辺をドラッグして切り抜きます。枠の中をドラッグすると位置が動きます。' }), el('div', { className: 'tools' }, ...ASPECTS.map(([k, n]) => button(n, () => { const b = base(), [W, H] = oriented(p, p.edit); app.aspect = k; app.tall = b.h * H > b.w * W; rebuild(); fitAspect(); }, app.aspect === k)), button('縦横を入れ替え', () => { app.tall = !app.tall; const c = p.edit.crop, [W, H] = oriented(p, p.edit), k = Math.min(1, W / (c.h * H), H / (c.w * W)), nw = c.h * H * k / W, nh = c.w * W * k / H; live({ crop: { w: nw, h: nh, x: clamp(c.x + c.w / 2 - nw / 2, 0, 1 - nw), y: clamp(c.y + c.h / 2 - nh / 2, 0, 1 - nh) } }); done('縦横を入れ替え'); })),
-    P('angle'), el('div', { className: 'tools', style: 'margin-top:10px' }, button('左に90度', () => turn(-90)), button('右に90度', () => turn(90)), button('左右反転', () => { live({ flipH: !p.edit.flipH, crop: { ...p.edit.crop, x: 1 - p.edit.crop.x - p.edit.crop.w }, angle: -p.edit.angle || 0, masks: flipMasks(p.edit.masks) }); done('左右反転'); }), button('リセット', reset)), size];
+    P('angle'), el('div', { className: 'tools', style: 'margin-top:10px' }, button('左に90度', () => turn(-90)), button('右に90度', () => turn(90)), button('左右反転', () => { live({ ...reorient(p.edit, 0), flipH: !p.edit.flipH, crop: { ...p.edit.crop, x: 1 - p.edit.crop.x - p.edit.crop.w }, angle: -p.edit.angle || 0 }); done('左右反転'); }), button('リセット', reset)), size];
+}
+const brushSlider = (kind, max) => slider({ key: 'brushSize', label: 'ブラシの大きさ', min: .2, max, step: .1, def: { heal: 2, mask: 6, warp: 10, select: 4 }[kind] }, () => app.size[kind], v => { app.size[kind] = v; ringUI(); }, () => {});
+function paneHeal(p) {
+  const hs = p.edit.heals, mode = app.healMode, drop = (list, label) => { const e = clone(p.edit); e.heals = list; app.hoverHeal = null; app.single = true; app.commit(e, label); app.single = false; };
+  const how = { fill: '消したいものを、少しはみ出すくらいに塗ってください。離すと、周りの模様で埋めます。影も一緒に塗ると自然に消えます。', heal: '見本の場所の模様を写し、塗った場所の明るさと色になじませます。自動でうまく消えないときに使います。', clone: '見本の場所を、明るさも色もそのまま写します。' }[mode];
+  return [el('div', { className: 'tools', style: 'padding-top:12px' }, ...Object.entries(HEAL_MODES).map(([k, n]) => button(n, () => { app.healMode = k; app.srcPick = k !== 'fill' && !app.healSrc; rebuild(); draw(); }, k === mode))), el('p', { className: 'hint', textContent: how }),
+    ...(mode === 'fill' ? [] : [el('div', { className: 'tools' }, button(app.srcPick ? '写真の上で見本の場所をクリック' : '見本の場所を選び直す', () => { app.srcPick = !app.srcPick; rebuild(); }, app.srcPick))]), brushSlider('heal', 15),
+    ...(hs.length ? [el('div', { className: 'tools', style: 'margin-top:12px' }, button('すべてやめる', () => drop([], '消した所をすべて戻す'))), ...hs.map((h, i) => { const n = el('div', { className: 'mask' }, el('span', { textContent: `${i + 1}. ${HEAL_MODES[h.mode]}` }), button('元に戻す', () => drop(hs.filter(x => x.id !== h.id), '消した所を戻す'))); n.onpointerenter = () => { app.hoverHeal = h.id; draw(); }; n.onpointerleave = () => { app.hoverHeal = null; draw(); }; return n; }).reverse()] : []),
+    el('p', { className: 'hint', textContent: '[ と ] でブラシの大きさ、スペースを押しながらドラッグで写真の移動、ホイールで拡大できます。' })];
 }
 function paneMask(p) {
   const ms = p.edit.masks, sel = ms.find(m => m.id === app.mask), c = effectiveCrop(p.edit, ...oriented(p, p.edit));
   const add = type => { if (ms.length >= MAX_MASKS) return app.said(`部分補正は${MAX_MASKS}個までです`); const L = app.L, vu = L ? [clamp(-L.x / L.w, 0, 1), clamp((L.W - L.x) / L.w, 0, 1)] : [0, 1], vv = L ? [clamp(-L.y / L.h, 0, 1), clamp((L.H - L.y) / L.h, 0, 1)] : [0, 1], sw = (vu[1] - vu[0]) * c.w, sh = (vv[1] - vv[0]) * c.h; // 拡大中でも見えている範囲の中央に置く
-    const at = (u, v) => [c.x + vu[0] * c.w + u * sw, c.y + vv[0] * c.h + v * sh], [x0, y0] = at(.5, .1), [x1, y1] = at(.5, .55), [cx, cy] = at(.5, .5), [W, H] = oriented(p, p.edit), rr = Math.min(sw * W, sh * H) * .3; const m = cleanMask({ type, x0, y0, x1, y1, cx, cy, rx: rr / W, ry: rr / H, name: MASK_TYPES[type], ...(type === 'luminance' ? { lumMin: 60 } : {}) }); app.mask = m.id; const e = clone(p.edit); e.masks.push(m); app.commit(e, `${MASK_TYPES[type]}を追加`); };
+    const at = (u, v) => [c.x + vu[0] * c.w + u * sw, c.y + vv[0] * c.h + v * sh], [x0, y0] = at(.5, .1), [x1, y1] = at(.5, .55), [cx, cy] = at(.5, .5), [W, H] = oriented(p, p.edit), rr = Math.min(sw * W, sh * H) * .3; const m = cleanMask({ type, x0, y0, x1, y1, cx, cy, rx: rr / W, ry: rr / H, name: MASK_TYPES[type], ...(type === 'luminance' ? { lumMin: 60 } : type === 'brush' ? { strokes: [] } : {}) }); app.mask = m.id; const e = clone(p.edit); e.masks.push(m); app.commit(e, `${MASK_TYPES[type]}を追加`); };
   const upd = (o, end) => { const m = p.edit.masks.find(x => x.id === app.mask); if (m) { Object.assign(m, o); draw(); sync(); } if (end) done(); }, S = q => slider(q, () => p.edit.masks.find(x => x.id === app.mask)?.[q.key] ?? q.def, v => upd({ [q.key]: v }), () => done(), { track: q.key === 'temp' || q.key === 'tint' ? TRACKS[q.key] : null });
-  const hint = el('p', { className: 'hint', textContent: '赤い部分が補正の範囲です。下の「露光量」などを動かすと赤は消え、効果が見えます。' }); if (sel) widgets.push(() => { hint.hidden = !idleMask(p.edit.masks.find(m => m.id === app.mask)); });
-  return [el('div', { className: 'tools', style: 'padding-top:12px' }, ...Object.entries(MASK_TYPES).map(([t, n]) => button(`${n}を追加`, () => add(t)))),
+  const hint = el('p', { className: 'hint', textContent: sel?.type === 'brush' ? '写真の上を塗ってください。赤い部分が補正の範囲です。下の「露光量」などを動かすと赤は消え、効果が見えます。' : '赤い部分が補正の範囲です。下の「露光量」などを動かすと赤は消え、効果が見えます。' }); if (sel) widgets.push(() => { hint.hidden = !idleMask(p.edit.masks.find(m => m.id === app.mask)); });
+  return [el('div', { className: 'tools', style: 'padding-top:12px' }, ...Object.entries(MASK_TYPES).filter(([t]) => t !== 'area').map(([t, n]) => button(`${n}を追加`, () => add(t))), button('選択範囲から追加', () => p.edit.sel ? app.studio.toMask() : (setTab('select'), app.said('先に範囲を選び、「この範囲を補正」を押してください')))),
     ...(ms.length ? ms.map(m => { const n = el('div', { className: 'mask' + (m === sel ? ' sel' : '') }, button(m.name || MASK_TYPES[m.type], () => { app.mask = m === sel ? null : m.id; rebuild(); draw(); }), button(m.on ? '隠す' : '表示', () => { m.on = !m.on; done('部分補正の表示'); }), button('削除', () => { const e = clone(p.edit); e.masks = e.masks.filter(x => x.id !== m.id); app.commit(e, '部分補正を削除'); })); return n; }) : [el('p', { className: 'hint', textContent: '空だけ暗く、顔だけ明るく、のように場所を決めて補正します。上のボタンで追加し、写真の上で位置と大きさを決めてください。' })]),
-    ...(sel ? [hint, el('div', { className: 'tools', style: 'margin:12px 0 6px' }, button('範囲を赤で表示', () => { app.showMask = !app.showMask; rebuild(); draw(); }, app.showMask), button('範囲を反転', () => { sel.invert = !sel.invert; done('範囲を反転'); rebuild(); }, sel.invert)), ...MASK_PARAMS.map(S), ...MASK_SHAPE.filter(q => q.key !== 'feather' || sel.type === 'radial').map(S)] : [])];
+    ...(sel?.type === 'brush' ? [el('div', { className: 'tools', style: 'margin-top:12px' }, button('塗る', () => { app.erase = false; rebuild(); }, !app.erase), button('塗った所を消す', () => { app.erase = true; rebuild(); }, app.erase)), brushSlider('mask', 30)] : []), ...(sel ? [hint, el('div', { className: 'tools', style: 'margin:12px 0 6px' }, button('範囲を赤で表示', () => { app.showMask = !app.showMask; rebuild(); draw(); }, app.showMask), button('範囲を反転', () => { sel.invert = !sel.invert; done('範囲を反転'); rebuild(); }, sel.invert)), ...MASK_PARAMS.map(S), ...MASK_SHAPE.filter(q => q.key !== 'feather' || ['radial', 'brush', 'area'].includes(sel.type)).map(q => S(sel.type === 'area' && q.key === 'feather' ? { ...q, def: 0 } : q))] : [])];
 }
 function panePreset(p) {
   const box = el('div', { className: 'presets' });
@@ -299,9 +327,10 @@ function O(id, tag, attrs, h) { let n = ov.get(id); if (!n) { n = svg(tag); n.ol
 const line = (id, tag, cls, a) => { O(id + '_', tag, { class: 'sh', ...a }); O(id, tag, { class: cls, ...a }); };
 const dot = (h, x, y, cur = 'grab') => { O('d' + h, 'circle', { class: 'dot', cx: x, cy: y, r: 7 }); O('t' + h, 'circle', { class: 'grip', cx: x, cy: y, r: 16, style: `cursor:${cur}` }, h); };
 function paintOverlay(L) {
-  const p = app.current, m = L && !L.crop && app.tab === 'mask' ? p.edit.masks.find(k => k.id === app.mask && k.on) : null, mode = !L || app.before ? '' : L.crop ? 'crop' : m ? m.type + m.id : '';
+  const p = app.current, m = L && !L.crop && app.tab === 'mask' ? p.edit.masks.find(k => k.id === app.mask && k.on) : null, studio = L && !app.before && !L.crop ? app.studio.overlayMode() : null, mode = !L || app.before ? '' : L.crop ? 'crop' : studio ? studio : app.tab === 'heal' ? 'heal' : m ? m.type + m.id : '';
   if (mode !== ovMode) { ovMode = mode; ov.clear(); overlay.replaceChildren(); } if (!mode) return;
   const X = u => (L.x + u * L.w) / L.dpr, Y = v => (L.y + v * L.h) / L.dpr, c = effectiveCrop(p.edit, ...oriented(p, p.edit));
+  if (studio) return app.studio.overlay(L, X, Y, { O, line, dot });
   if (L.crop) {
     const x = X(c.x), y = Y(c.y), w = c.w * L.w / L.dpr, h = c.h * L.h / L.dpr;
     O('shade', 'path', { class: 'shade', d: `M0 0H${L.W}V${L.H}H0ZM${x} ${y}h${w}v${h}h${-w}Z` });
@@ -311,6 +340,13 @@ function paintOverlay(L) {
     for (const [k, a, b, cur] of [['nw', 0, 0, 'nwse'], ['ne', 1, 0, 'nesw'], ['sw', 0, 1, 'nesw'], ['se', 1, 1, 'nwse']]) dot(k, x + a * w, y + b * h, cur + '-resize');
     return;
   }
+  if (mode === 'heal') {
+    const M = mapper(p, p.edit), at = q => { const [u, v] = M.from(...q); return [X(u), Y(v)]; }, path = (id, h) => O(id, 'path', h ? { class: 'stroke', d: h.pts.map((q, i) => (i ? 'L' : 'M') + at(q)).join('') + (h.pts.length < 2 ? 'h.01' : ''), 'stroke-width': 2 * h.r * Math.max(p.w, p.h) * L.s / L.dpr, style: '' } : { class: 'stroke', style: 'display:none' });
+    path('live', act?.k === 'paint' ? act.s : p.healing ? p.edit.heals.at(-1) : null); path('hover', p.edit.heals.find(h => h.id === app.hoverHeal));
+    const src = app.healMode !== 'fill' && app.healSrc ? act?.k === 'paint' && app.healOff ? [act.s.pts.at(-1)[0] + app.healOff[0], act.s.pts.at(-1)[1] + app.healOff[1]] : app.healSrc : null, [sx, sy] = src ? at(src) : [0, 0], show = src ? '' : 'display:none'; for (const [k, cl] of [['src_', 'sh'], ['src', 'ln']]) O(k, 'path', { class: cl, d: `M${sx - 11} ${sy}h22M${sx} ${sy - 11}v22`, style: show });
+    return;
+  }
+  if (['brush', 'luminance', 'area'].includes(m.type)) return;
   const U = x => X((x - c.x) / c.w), V = y => Y((y - c.y) / c.h);
   if (m.type === 'linear') {
     const a = [U(m.x0), V(m.y0)], b = [U(m.x1), V(m.y1)], dx = b[0] - a[0], dy = b[1] - a[1], n = Math.hypot(dx, dy) || 1, px = -dy / n * 3000, py = dx / n * 3000;
@@ -326,13 +362,44 @@ function paintOverlay(L) {
     dot('c', cx, cy, 'move'); dot('lx', cx - rx, cy, 'ew-resize'); dot('rx', cx + rx, cy, 'ew-resize'); dot('ty', cx, cy - ry, 'ns-resize'); dot('ry', cx, cy + ry, 'ns-resize');
   }
 }
-let act = null; const pts = new Map();
+let act = null, space = false; const pts = new Map(), ring = $('#ring');
+/* ---------- ブラシ ---------- */
+const brushKind = () => app.before || !app.current?.tex ? null : app.tab === 'heal' ? 'heal' : app.tab === 'mask' && maskNow()?.type === 'brush' && maskNow().on ? 'mask' : app.studio.brush();
+function ringUI(e) {
+  const k = brushKind(), L = app.L, on = k && L && !app.srcPick && !space; stage.classList.toggle('brush', !!on); if (e) ring.at = [e.clientX, e.clientY, e.target]; const at = ring.at;
+  ring.hidden = !on || !at || !at[2] || !!at[2].closest?.('button,#split'); if (ring.hidden) return;
+  const r = stage.getBoundingClientRect(), d = 2 * app.size[k] / 100 * Math.max(app.current.w, app.current.h) * L.s / L.dpr; ring.style.cssText = `width:${d}px;height:${d}px;transform:translate(${at[0] - r.left - d / 2}px,${at[1] - r.top - d / 2}px)`;
+}
+stage.addEventListener('pointermove', ringUI); stage.addEventListener('pointerleave', () => { ring.at = null; ring.hidden = true; });
+/** 画面の位置を筆の座標へ。消すは元画像、部分補正は切り抜き前の枠が基準 */
+function brushAt(kind, uv) { const p = app.current; if (kind === 'heal') return mapper(p, p.edit).to(...uv); if (kind === 'warp' || kind === 'select') return mapper(p, p.edit)[kind === 'warp' ? 'toFlat' : 'to'](...uv); const c = effectiveCrop(p.edit, ...oriented(p, p.edit)); return [c.x + uv[0] * c.w, c.y + uv[1] * c.h]; }
+function addPoint(s, q, W, H) { const a = s.pts.at(-1); q = q.map(v => +clamp(v, -1, 2).toFixed(5)); if (a && Math.hypot((q[0] - a[0]) * W, (q[1] - a[1]) * H) < s.r * Math.max(W, H) * .2) return; if (s.pts.length >= MAX_POINTS - 1) s.pts = s.pts.filter((_, i) => i % 2 === 0); s.pts.push(q); }
+function startPaint(e, kind) {
+  const p = app.current, q = brushAt(kind, uvAt(e)), r = app.size[kind] / 100, [W, H] = kind !== 'mask' ? [p.w, p.h] : oriented(p, p.edit);
+  if (kind === 'heal') {
+    if (app.srcPick || e.altKey) { app.healSrc = q; app.healOff = null; app.srcPick = false; if (app.healMode === 'fill') app.healMode = 'heal'; rebuild(); draw(); return; }
+    if (app.healMode !== 'fill' && !app.healSrc) { app.said('先に、見本にする場所を写真の上でクリックしてください'); app.srcPick = true; rebuild(); return; }
+    if (p.edit.heals.length >= MAX_HEALS) return app.said(`消せるのは${MAX_HEALS}か所までです`);
+    if (app.healMode !== 'fill') app.healOff ??= [app.healSrc[0] - q[0], app.healSrc[1] - q[1]];
+  }
+  const s = { r, pts: [] }; addPoint(s, q, W, H); if (kind === 'warp' || kind === 'select') { if (!app.studio.startStroke(kind, s, e)) return; }
+  if (kind === 'mask') { const m = maskNow(); if (m.strokes.length >= 300) return app.said('1つのブラシに塗れるのは300筆までです。新しいブラシを追加してください'); if (e.altKey !== app.erase) s.erase = true; m.strokes.push(s); }
+  act = { k: 'paint', id: e.pointerId, kind, s, W, H }; app.dragging = true; draw();
+}
+function endPaint(cancel) {
+  const { kind, s } = act, p = app.current; act = null; app.dragging = false; if (kind === 'warp' || kind === 'select') return app.studio.endStroke(kind, s, cancel);
+  if (kind === 'mask') { if (cancel) { const m = maskNow(); if (m) m.strokes = m.strokes.filter(x => x !== s); draw(); } else doneOne(s.erase ? 'ブラシの範囲を消す' : 'ブラシで塗る'); return; }
+  if (cancel) return draw();
+  try { p.edit.heals = [...p.edit.heals, cleanHeal({ mode: app.healMode, ...s, ...(app.healOff ? { dx: app.healOff[0], dy: app.healOff[1] } : {}) })]; doneOne(HEAL_MODES[app.healMode]); } catch (e) { console.error(e); app.said('見本の場所が遠すぎます。選び直してください'); draw(); }
+}
 const maskNow = () => app.current.edit.masks.find(m => m.id === app.mask);
 stage.addEventListener('pointerdown', e => {
-  if (!app.L || e.button > 0 || e.target.closest('button,#split')) return; const p = app.current, h = e.target.dataset?.h; stage.setPointerCapture(e.pointerId); pts.set(e.pointerId, [e.clientX, e.clientY]);
-  if (pts.size === 2 && !app.L.crop) { if (act?.k === 'mask') { const m = maskNow(); if (m) Object.assign(m, act.m); app.dragging = false; stage.style.cursor = ''; draw(); } const [a, b] = [...pts.values()]; act = { k: 'pinch', d: Math.hypot(a[0] - b[0], a[1] - b[1]), s: app.L.s }; return; }
+  if (!app.L || e.button > 1 || e.target.closest('button,#split')) return; const p = app.current, h = e.target.dataset?.h; if (e.button === 1) e.preventDefault(); stage.setPointerCapture(e.pointerId); pts.set(e.pointerId, [e.clientX, e.clientY]);
+  if (pts.size === 2 && !app.L.crop) { if (act?.k === 'paint') endPaint(true); if (act?.k === 'studio') { app.studio.end(true); app.dragging = false; stage.style.cursor = ''; } if (act?.k === 'mask') { const m = maskNow(); if (m) Object.assign(m, act.m); app.dragging = false; stage.style.cursor = ''; draw(); } const [a, b] = [...pts.values()]; act = { k: 'pinch', d: Math.hypot(a[0] - b[0], a[1] - b[1]), s: app.L.s }; return; }
   if (act) return; // 2本目の指で枠が飛ばないように
   if (app.picking) { const [u, v] = uvAt(e); if (u > 0 && v > 0 && u < 1 && v < 1) { const { temp, tint } = p.profile.pick(app.engine.sample(p, p.edit, u, v)); app.picking = false; live({ temp, tint }); done('スポイトで色温度を合わせる'); rebuild(); app.said(null); } return; }
+  const kind = brushKind(); if (kind && !space && e.button === 0) { ringUI(e); startPaint(e, kind); return; }
+  if (!space && e.button === 0 && app.studio.down(e, h, uvAt(e))) { act = { k: 'studio', id: e.pointerId }; app.dragging = true; if (h) stage.style.cursor = e.target.style.cursor; draw(); return; }
   const uv = uvAt(e), c = { ...effectiveCrop(p.edit, ...oriented(p, p.edit)) }, id = e.pointerId; if (h && app.L.crop) act = { k: 'crop', id, h, uv, c };
   else if (h) act = { k: 'mask', id, h, uv, m: { ...maskNow() }, c };
   else if (!app.L.crop) { act = { k: 'pan', id, x: e.clientX, y: e.clientY, vx: app.view.x, vy: app.view.y }; if (!app.view.fit) stage.classList.add('panning'); }
@@ -342,6 +409,8 @@ stage.addEventListener('pointermove', e => {
   if (!act || !app.L) return; const p = app.current, L = app.L; if (pts.has(e.pointerId)) pts.set(e.pointerId, [e.clientX, e.clientY]);
   if (act.k === 'pinch') { if (pts.size === 2) { const [a, b] = [...pts.values()]; zoomTo(act.s * Math.hypot(a[0] - b[0], a[1] - b[1]) / act.d, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2); } return; }
   if (e.pointerId !== act.id) return;
+  if (act.k === 'paint') { const warp = act.kind === 'warp'; for (const q of e.getCoalescedEvents?.().length ? e.getCoalescedEvents() : [e]) { if (warp && act.s.pts.length > MAX_POINTS - 20) act.s = app.studio.nextStroke(act.s); addPoint(act.s, brushAt(act.kind, uvAt(q)), act.W, act.H); } draw(); return; }
+  if (act.k === 'studio') { app.studio.move(e, uvAt(e)); draw(); return; }
   if (act.k === 'pan') { if (app.view.fit) return; app.view.x = clamp(act.vx - (e.clientX - act.x) * L.dpr / L.w, 0, 1); app.view.y = clamp(act.vy - (e.clientY - act.y) * L.dpr / L.h, 0, 1); draw(); return; }
   const [u, v] = uvAt(e);
   if (act.k === 'crop') live({ crop: dragCrop(p, act.c, act.h, u - act.uv[0], v - act.uv[1]) });
@@ -356,11 +425,11 @@ function dragMask(o, h, c, from, to, both) {
   if (kx === ky) kx = ky = clamp(kx, .01 / Math.min(o.rx, o.ry), 2 / Math.max(o.rx, o.ry)); // 縦横の形を保ったまま上限・下限で止める
   return { rx: clamp(o.rx * kx, .01, 2), ry: clamp(o.ry * ky, .01, 2) };
 }
-const up = e => { pts.delete(e.pointerId); if (act && act.id === e.pointerId && (act.k === 'crop' || act.k === 'mask')) { app.dragging = false; stage.style.cursor = ''; const k = act.k; act = null; if (k === 'crop') app.current.edit.crop = effectiveCrop(app.current.edit, ...oriented(app.current, app.current.edit)); done(); } if (!pts.size) act = null; stage.classList.remove('panning'); };
+const up = e => { pts.delete(e.pointerId); if (act?.k === 'paint' && act.id === e.pointerId) endPaint(e.type === 'pointercancel'); if (act?.k === 'studio' && act.id === e.pointerId) { act = null; app.dragging = false; stage.style.cursor = ''; app.studio.end(e.type === 'pointercancel'); draw(); } if (act && act.id === e.pointerId && (act.k === 'crop' || act.k === 'mask')) { app.dragging = false; stage.style.cursor = ''; const k = act.k; act = null; if (k === 'crop') app.current.edit.crop = effectiveCrop(app.current.edit, ...oriented(app.current, app.current.edit)); done(); } if (!pts.size) act = null; stage.classList.remove('panning'); };
 stage.addEventListener('pointerup', up); stage.addEventListener('pointercancel', up);
 // 傾けた写真では、枠が写真の外へ出る手前で止め、動ける向きへは滑らせる
 function dragCrop(p, c, h, dx, dy) {
-  const to = rawCrop(p, c, h, dx, dy); if (!p.edit.angle) return to; const [W, H] = oriented(p, p.edit);
+  const to = rawCrop(p, c, h, dx, dy); if (!p.edit.angle && !hasPersp(p.edit)) return to; const [W, H] = oriented(p, p.edit);
   const ok = q => { const r = effectiveCrop({ ...p.edit, crop: q }, W, H); return ['x', 'y', 'w', 'h'].every(k => Math.abs(r[k] - q[k]) < 1e-5); };
   const keep = (a, b) => { if (ok(b)) return b; const mix = t => Object.fromEntries(['x', 'y', 'w', 'h'].map(k => [k, a[k] + (b[k] - a[k]) * t])); let lo = 0, hi = 1; for (let i = 0; i < 16; i++) { const t = (lo + hi) / 2; ok(mix(t)) ? lo = t : hi = t; } return mix(lo); };
   let q = keep(c, to); if (h !== 'move' && aspectOf(p)) return q; q = keep(q, { ...q, x: to.x, w: to.w }); return keep(q, { ...q, y: to.y, h: to.h });
@@ -380,7 +449,7 @@ function zoomTo(s, cx, cy) {
 }
 const zoomUI = () => { press($('#zoom'), 'z', app.view.fit ? 'fit' : app.view.scale); stage.classList.toggle('pan', !app.view.fit); };
 stage.addEventListener('wheel', e => { e.preventDefault(); if (app.L) zoomTo(app.L.s * Math.exp(-e.deltaY * (e.deltaMode ? .05 : .0016)), e.clientX, e.clientY); }, { passive: false });
-stage.addEventListener('dblclick', e => { if (!e.target.closest('button,#split') && !e.target.dataset?.h) zoomTo(app.view.fit ? 1 : 0, e.clientX, e.clientY); });
+stage.addEventListener('dblclick', e => { if (!e.target.closest('button,#split') && !e.target.dataset?.h && !brushKind() && !app.studio.dbl(e)) zoomTo(app.view.fit ? 1 : 0, e.clientX, e.clientY); });
 $('#zoom').onclick = e => { const z = e.target.dataset.z; if (z) z === 'fit' ? zoomTo(0) : zoomTo(+z); };
 
 /* ---------- 表示の切り替え ---------- */
@@ -398,10 +467,11 @@ function pasteEdit() { if (!clipboard) return app.said('先に「調整をコピ
 addEventListener('keydown', e => {
   if (!app.current || document.querySelector('dialog[open]') || e.target.matches('input[type=text],textarea,select')) return; const c = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
   const next = d => { const i = app.photos.indexOf(app.current) + d; if (app.photos[i]) app.open(app.photos[i]); };
-  const f = c ? { z: () => app.step(e.shiftKey ? 1 : -1), y: () => app.step(1), e: openExport, c: () => getSelection().isCollapsed && copyEdit(), v: pasteEdit }[k] : e.altKey ? null : { '\\': () => hold(true), '¥': () => hold(true), j: toggleClip, z: () => zoomTo(app.view.fit ? 1 : 0), r: () => setTab(app.tab === 'crop' ? 'adjust' : 'crop'), m: () => setTab(app.tab === 'mask' ? 'adjust' : 'mask'), escape: () => { app.picking = false; setTab('adjust'); }, ...(e.target.matches('input[type=range],[role=slider]') ? {} : { arrowleft: () => next(-1), arrowright: () => next(1) }) }[k];
+  const f = c ? { z: () => app.step(e.shiftKey ? 1 : -1), y: () => app.step(1), e: openExport, ...app.studio.ctrlKeys(e), c: () => getSelection().isCollapsed && copyEdit(), v: pasteEdit }[k] : e.altKey ? null : { '\\': () => hold(true), '¥': () => hold(true), j: toggleClip, z: () => zoomTo(app.view.fit ? 1 : 0), r: () => setTab(app.tab === 'crop' ? 'adjust' : 'crop'), m: () => setTab(app.tab === 'mask' ? 'adjust' : 'mask'), h: () => setTab(app.tab === 'heal' ? 'adjust' : 'heal'), s: () => setTab(app.tab === 'select' ? 'adjust' : 'select'), l: () => setTab(app.tab === 'layer' ? 'adjust' : 'layer'), w: () => setTab(app.tab === 'warp' ? 'adjust' : 'warp'), ...(brushKind() || app.tab === 'select' ? { '[': () => resize(1 / 1.15), ']': () => resize(1.15), ' ': () => { if (!space) { space = true; stage.classList.add('pan'); ringUI(); } } } : {}), escape: () => { if (app.studio.escape()) return; app.picking = false; setTab('adjust'); }, ...(e.target.matches('input[type=range],[role=slider]') ? {} : { arrowleft: () => next(-1), arrowright: () => next(1), ...app.studio.keys(e) }) }[k];
   if (f) { e.preventDefault(); f(); }
 });
-addEventListener('keyup', e => ['\\', '¥'].includes(e.key) && hold(false));
+const resize = k => { const b = brushKind(); if (!b) return; app.size[b] = clamp(+(app.size[b] * k).toFixed(1) + (k > 1 && app.size[b] < .7 ? .1 : 0), .2, b === 'heal' ? 15 : 30); sync(); ringUI(); };
+addEventListener('keyup', e => ['\\', '¥'].includes(e.key) && hold(false)); const spaceUp = () => { if (space) { space = false; zoomUI(); ringUI(); } }; addEventListener('keyup', e => e.key === ' ' && spaceUp()); addEventListener('blur', spaceUp);
 new ResizeObserver(draw).observe(stage);
 
 /* ---------- 開く ---------- */
@@ -414,12 +484,12 @@ addEventListener('drop', async e => { const ok = hasFiles(e); e.preventDefault()
 
 /* ---------- 書き出し ---------- */
 const ex = { format: 'jpeg', quality: 92, longEdge: null };
-function openExport() { if (!app.current?.tex) return; exInfo(); $('#ex-allf').hidden = app.photos.length < 2; $('#d-export').showModal(); }
+function openExport() { if (!app.current?.tex) return; exInfo(); $('#ex-alpha').hidden = !app.current.edit.cut; $('#ex-allf').hidden = app.photos.length < 2; $('#d-export').showModal(); }
 const exInfo = () => { const [w, h] = outputSize(app.current, app.current.edit), k = ex.longEdge ? Math.min(1, ex.longEdge / Math.max(w, h)) : 1; $('#ex-info').textContent = `${Math.round(w * k)} × ${Math.round(h * k)}px、sRGB`; };
 $('#b-export').onclick = openExport; $('#ex-format').onclick = e => { const f = e.target.dataset.f; if (f) { ex.format = f; press($('#ex-format'), 'f', f); $('#ex-qf').hidden = f !== 'jpeg'; } }; $('#ex-q').oninput = e => { ex.quality = +e.target.value; $('#ex-qo').textContent = ex.quality; }; $('#ex-size').onchange = e => { ex.longEdge = +e.target.value || null; exInfo(); };
 $('#ex-go').onclick = async () => {
   const b = $('#ex-go'), start = app.current, list = $('#ex-all').value === 'all' && app.photos.length > 1 ? [...app.photos] : [start]; b.disabled = true; let n = 0;
-  try { for (const p of list) { if (!p.tex) await app.open(p); if (!p.tex) continue; b.textContent = '細部の現像を待っています'; await app.untilFull(p); const r = await exportPhoto(app.engine, p, clone(p.edit), ex, q => b.textContent = `${list.length > 1 ? `${n + 1}/${list.length}枚目 ` : ''}${Math.round(q * 100)}%`); download(r); n++; } if (list.length > 1) await app.open(start); $('#d-export').close(); app.said(n > 1 ? `${n}枚を書き出しました` : n ? '書き出しました' : '書き出せる写真がありませんでした'); }
+  try { for (const p of list) { if (!p.tex) await app.open(p); if (!p.tex) continue; b.textContent = '細部の現像を待っています'; await app.untilFull(p); await app.healed(p); const r = await exportPhoto(app.engine, p, clone(p.edit), ex, q => b.textContent = `${list.length > 1 ? `${n + 1}/${list.length}枚目 ` : ''}${Math.round(q * 100)}%`); download(r); n++; } if (list.length > 1) await app.open(start); $('#d-export').close(); app.said(n > 1 ? `${n}枚を書き出しました` : n ? '書き出しました' : '書き出せる写真がありませんでした'); }
   catch (e) { console.error(e); $('#ex-info').textContent = `書き出せませんでした。大きさを小さくしてもう一度試してください(${e.message})`; } b.disabled = false; b.textContent = '書き出す';
 };
 
@@ -442,6 +512,9 @@ $('#ai-copy').onclick = async e => { const b = e.currentTarget; try { await navi
 $('#ai-app').onclick = e => { const a = e.target.dataset.a; if (a) { how = a; press($('#ai-app'), 'a', a); $('#ai-how').innerHTML = HOW[a](link.url); } };
 
 /* ---------- 起動 ---------- */
-try { app.engine = new Engine(canvas); zoomUI(); if (RELAY && localStorage.getItem('gz.ai')) link.start(); }
+app.store = new Store(() => { app.store.version++; draw(); }); app.store.version = 0; app.store.onFull = () => app.said('保存領域が足りないため、重ねた写真や選択範囲は、ページを閉じると消えます');
+app.studio = new Studio({ app, $, el, button, slider, section, brushSlider, live, done, doneOne, draw, rebuild, sync, setTab, mapMasks, widgets: () => widgets, press });
+{ const ids = []; for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k.startsWith('gz.e.')) try { const d = JSON.parse(localStorage.getItem(k)); ids.push(...usedAssets(d)); } catch { /* 壊れた保存は無視 */ } } app.store.sweep(ids); }
+try { app.engine = new Engine(canvas, app.store); zoomUI(); if (RELAY && localStorage.getItem('gz.ai')) link.start(); }
 catch (e) { console.error(e); $('#welcome .copy').replaceChildren(el('h1', { textContent: 'このブラウザでは動きません' }), el('p', { textContent: e.message })); }
 canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); app.said('GPUの処理が中断されました。ページを再読み込みしてください。編集内容は保存されています', true); });

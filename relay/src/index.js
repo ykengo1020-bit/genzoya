@@ -65,7 +65,7 @@ export class Room extends DurableObject {
     if (!ws) return fail('Genzoya is not open. Ask the person to open the Genzoya page in their browser and switch on the AI connection (AIとつなぐ), then try again.');
     const id = `${Date.now()}-${++this.n}`;
     return new Promise(done => {
-      const timer = setTimeout(() => { this.waiting.delete(id); done(fail('The app did not answer in time. Its tab may be asleep; ask the person to bring the Genzoya tab to the front.')); }, name === 'export_photo' ? 110000 : 55000);
+      const timer = setTimeout(() => { this.waiting.delete(id); done(fail('The app did not answer in time. Its tab may be asleep; ask the person to bring the Genzoya tab to the front.')); }, ['export_photo', 'select_area'].includes(name) ? 110000 : 55000);
       this.waiting.set(id, r => { clearTimeout(timer); this.waiting.delete(id); done(r); });
       try { ws.send(JSON.stringify({ id, name, args })); } catch { this.waiting.get(id)?.(fail('The connection to the app was lost. Try again.')); }
     });
